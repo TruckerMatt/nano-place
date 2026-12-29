@@ -1,0 +1,262 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#070b14" />
+    <title>NanoPlace — 1000×1000 Feeless Pixel Canvas</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div id="app">
+      <!-- Top HUD -->
+      <header class="hud-top">
+        <div class="hud-group brand-group">
+          <div class="logo-dot" aria-hidden="true"></div>
+          <div>
+            <h1 class="brand-title">NanoPlace</h1>
+            <p class="brand-sub">1000×1000 · 0.0001 XNO/px</p>
+          </div>
+        </div>
+
+        <div class="hud-group status-group">
+          <button id="coord-btn" type="button" class="pill pill-mono" title="Copy shareable link to current coordinates">
+            (500, 500) · 2×
+          </button>
+          <div class="pill pill-stats" id="stats-pill" title="Live canvas activity">
+            <span class="live-dot" id="live-dot"></span>
+            <span id="online-count">0 online</span>
+            <span class="sep">·</span>
+            <span id="placed-count">0 px</span>
+          </div>
+        </div>
+
+        <div class="hud-group actions-group">
+          <button id="session-btn" type="button" class="pill pill-accent">
+            Prepaid: 0 px
+          </button>
+          <button id="export-btn" type="button" class="pill" title="Download 1000×1000 PNG snapshot">
+            Export PNG
+          </button>
+          <a
+            href="https://webnano-wallet.betatestermatt.workers.dev"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="pill pill-link"
+          >
+            WebNano
+          </a>
+          <a
+            href="https://github.com/TruckerMatt/nano-place"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="pill pill-link"
+          >
+            GitHub
+          </a>
+        </div>
+      </header>
+
+      <!-- Main interactive canvas viewport -->
+      <main class="stage" id="stage">
+        <canvas id="board" aria-label="1000 by 1000 collaborative Nano pixel canvas"></canvas>
+
+        <!-- Loading banner -->
+        <div id="loading-overlay" class="loading-overlay">
+          <div class="spinner" aria-hidden="true"></div>
+          <span>Loading 1,000,000 pixels…</span>
+        </div>
+
+        <!-- Toast notifications -->
+        <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+        <!-- Zoom controls -->
+        <div class="zoom-controls" aria-label="Zoom controls">
+          <button id="zoom-in" type="button" title="Zoom in">+</button>
+          <button id="zoom-out" type="button" title="Zoom out">−</button>
+          <button id="zoom-reset" type="button" title="Center canvas">⌖</button>
+        </div>
+
+        <!-- Minimap -->
+        <div class="minimap-wrap" title="Click or drag to jump">
+          <canvas id="minimap" width="120" height="120"></canvas>
+        </div>
+
+        <!-- Single pixel action popover -->
+        <div id="single-bar" class="action-bar" hidden>
+          <span class="swatch-preview" id="single-swatch"></span>
+          <span id="single-label" class="action-label">(500, 500)</span>
+          <button id="single-paint-btn" type="button" class="btn-primary">
+            Paint · 0.0001 XNO
+          </button>
+          <button id="single-cancel-btn" type="button" class="btn-ghost" title="Cancel selection">
+            ✕
+          </button>
+        </div>
+
+        <!-- Multi-pixel stamp commit bar -->
+        <div id="batch-bar" class="action-bar" hidden>
+          <span id="batch-label" class="action-label">0 / 25 pixels drafted</span>
+          <button id="batch-undo-btn" type="button" class="btn-ghost">Undo</button>
+          <button id="batch-clear-btn" type="button" class="btn-ghost">Clear</button>
+          <button id="batch-paint-btn" type="button" class="btn-primary">
+            Paint Batch
+          </button>
+        </div>
+
+        <!-- Pixel inspector card -->
+        <aside id="inspector-card" class="inspector-card" hidden>
+          <div class="inspector-head">
+            <div class="inspector-title">
+              <span class="swatch-preview" id="insp-swatch"></span>
+              <strong id="insp-coords">(0, 0)</strong>
+            </div>
+            <button id="insp-close-btn" type="button" class="btn-icon" aria-label="Close inspector">✕</button>
+          </div>
+          <dl class="inspector-grid">
+            <dt>Color</dt>
+            <dd id="insp-color">White (#FFFFFF)</dd>
+            <dt>Painter</dt>
+            <dd id="insp-payer" class="mono">Unpainted</dd>
+            <dt>Method</dt>
+            <dd id="insp-method">—</dd>
+            <dt>Updated</dt>
+            <dd id="insp-time">—</dd>
+          </dl>
+          <a
+            id="insp-tx-link"
+            href="#"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="inspector-tx"
+            hidden
+          >
+            View on BlockLattice ↗
+          </a>
+        </aside>
+      </main>
+
+      <!-- Bottom Palette & Mode Dock -->
+      <footer class="dock">
+        <div class="dock-toolbar">
+          <div class="mode-tabs" role="tablist" aria-label="Canvas mode">
+            <button type="button" class="mode-tab active" data-mode="single" role="tab" aria-selected="true">
+              Single
+            </button>
+            <button type="button" class="mode-tab" data-mode="batch" role="tab" aria-selected="false">
+              Stamp (≤25)
+            </button>
+            <button type="button" class="mode-tab" data-mode="inspect" role="tab" aria-selected="false">
+              Inspect
+            </button>
+          </div>
+
+          <label class="instant-toggle" id="instant-wrap" title="Paint immediately using your prepaid session balance">
+            <input type="checkbox" id="instant-toggle" />
+            <span>Instant Paint</span>
+          </label>
+
+          <div class="selected-color" id="selected-color-readout">
+            <span class="swatch-preview" id="active-swatch"></span>
+            <span id="active-color-name">Nano Blue</span>
+          </div>
+        </div>
+
+        <div id="palette-grid" class="palette-grid" role="group" aria-label="32-color palette"></div>
+      </footer>
+    </div>
+
+    <!-- Prepaid Paint Session Modal -->
+    <div id="session-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="session-modal-title" hidden>
+      <div class="modal-card">
+        <div class="modal-head">
+          <h2 id="session-modal-title">Prepaid Paint Session</h2>
+          <button id="session-close-btn" type="button" class="btn-icon" aria-label="Close modal">✕</button>
+        </div>
+
+        <p class="modal-desc">
+          Top up once to paint instantly with <strong>0ms latency</strong> — no wallet popup per pixel.
+          Unused credits stay on your browser session token.
+        </p>
+
+        <div class="session-balance-box">
+          <div>
+            <div class="label-sm">Current Balance</div>
+            <div class="balance-big" id="modal-balance-xno">0.0000 XNO</div>
+            <div class="label-sm" id="modal-balance-px">0 pixels available</div>
+          </div>
+          <button id="session-clear-btn" type="button" class="btn-ghost" hidden>
+            Clear
+          </button>
+        </div>
+
+        <div class="preset-row">
+          <button type="button" class="preset-btn" data-amount="0.001">
+            <strong>10 px</strong>
+            <span>0.001 XNO</span>
+          </button>
+          <button type="button" class="preset-btn" data-amount="0.005">
+            <strong>50 px</strong>
+            <span>0.005 XNO</span>
+          </button>
+          <button type="button" class="preset-btn" data-amount="0.01">
+            <strong>100 px</strong>
+            <span>0.01 XNO</span>
+          </button>
+        </div>
+
+        <form id="custom-topup-form" class="inline-form">
+          <input
+            id="custom-topup-input"
+            type="text"
+            inputmode="decimal"
+            placeholder="Custom XNO (min 0.0005)"
+            value="0.005"
+          />
+          <button id="create-intent-btn" type="submit" class="btn-primary">
+            Create Top-Up
+          </button>
+        </form>
+
+        <div id="topup-panel" class="topup-panel" hidden>
+          <div class="topup-amount" id="topup-amount-display"></div>
+
+          <button id="topup-webnano-btn" type="button" class="btn-emerald full-width" hidden>
+            Pay with WebNano (1-Click)
+          </button>
+          <button id="topup-webwallet-btn" type="button" class="btn-emerald full-width">
+            Pay with WebNano Web
+          </button>
+
+          <div class="qr-box">
+            <img id="topup-qr-img" width="168" height="168" alt="Nano top-up QR code" />
+          </div>
+
+          <div class="topup-actions">
+            <a id="topup-wallet-link" href="#" class="btn-blue">Open in Nano Wallet</a>
+            <button id="topup-copy-amt-btn" type="button" class="btn-ghost">Copy Exact Amount</button>
+          </div>
+
+          <p class="topup-status" id="topup-status">Waiting for payment…</p>
+
+          <form id="topup-hash-form" class="inline-form">
+            <input
+              id="topup-hash-input"
+              type="text"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="Or paste 64-char block hash"
+            />
+            <button id="topup-verify-btn" type="submit" class="btn-primary">
+              Verify
+            </button>
+          </form>
+
+          <p class="modal-error" id="topup-error"></p>
+        </div>
+      </div>
+    </div>
+
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>
