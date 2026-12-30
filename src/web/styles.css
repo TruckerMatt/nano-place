@@ -296,6 +296,18 @@ body {
   max-width: calc(100vw - 24px);
 }
 
+/* Below the header: the palette would cover it on small screens. */
+.action-bar.paid-bar {
+  top: 108px;
+  bottom: auto;
+  width: max-content;
+  border-radius: 16px;
+}
+
+.paid-bar .action-label {
+  white-space: normal;
+}
+
 .action-label {
   font-size: 12px;
   font-family: var(--mono);
@@ -718,5 +730,9 @@ body {
 
   .action-bar {
     bottom: 180px;
+  }
+  .action-bar.paid-bar {
+    top: 140px;
+    bottom: auto;
   }
 }

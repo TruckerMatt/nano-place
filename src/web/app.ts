@@ -11,6 +11,8 @@ import {
   priceXnoForPixelCount,
   type PixelInput,
 } from "../palette";
+import { openLiveSocket } from "./live-socket";
+import { PaidProofs } from "./paid-proofs";
 import { renewSession, sessionExpiry, shouldRenewSession } from "./session-renewal";
 
 type Mode = "single" | "batch" | "inspect";
@@ -146,6 +148,10 @@ const batchUndoBtn = getEl<HTMLButtonElement>("batch-undo-btn");
 const batchClearBtn = getEl<HTMLButtonElement>("batch-clear-btn");
 const batchPaintBtn = getEl<HTMLButtonElement>("batch-paint-btn");
 
+const paidBar = getEl<HTMLDivElement>("paid-bar");
+const paidLabel = getEl<HTMLSpanElement>("paid-label");
+const paidRetryBtn = getEl<HTMLButtonElement>("paid-retry-btn");
+
 const inspectorCard = getEl<HTMLElement>("inspector-card");
 const inspSwatch = getEl<HTMLSpanElement>("insp-swatch");
 const inspCoords = getEl<HTMLElement>("insp-coords");
@@ -224,7 +230,18 @@ let dpr = Math.min(window.devicePixelRatio || 1, 2);
   if (Number.isFinite(pz) && pz >= MIN_ZOOM && pz <= MAX_ZOOM) zoom = pz;
 }
 
+function openPaidProofs(): PaidProofs {
+  try {
+    return new PaidProofs(window.localStorage);
+  } catch {
+    return new PaidProofs(null);
+  }
+}
+const paidProofs = openPaidProofs();
+const paintFetch = paidProofs.track((input, init) => fetch(input, init));
+
 const nano402Fetch = createNano402BrowserFetch({
+  fetchImpl: paintFetch,
   pollUrl: "/api/check-payment",
   webWalletUrl: WEB_WALLET_URL,
   title: "Pay for Pixels (Nano)",
@@ -587,9 +604,79 @@ function resizeCanvas(): void {
 }
 
 // Painting & Inspection
+async function readError(res: Response): Promise<string> {
+  try {
+    const err = (await res.json()) as { error?: string };
+    if (err.error) return err.error;
+  } catch {
+    // Fallback message
+  }
+  return `Paint failed (HTTP ${res.status})`;
+}
+
+/** Offers a payment that the server accepted but could not paint yet. */
+function updatePaidUi(): void {
+  const proof = paidProofs.next();
+  paidBar.hidden = proof === null || isPainting;
+  paidRetryBtn.disabled = isPainting;
+  if (proof) {
+    const until = new Date(proof.expiresAt * 1000).toLocaleTimeString();
+    paidLabel.textContent = `Your last payment is not painted yet. Try again until ${until}.`;
+  }
+}
+
+/** Sends the stored proof again. Never asks for another payment. */
+async function retryPaidPaint(): Promise<void> {
+  const proof = paidProofs.next();
+  if (!proof || isPainting) {
+    updatePaidUi();
+    return;
+  }
+  isPainting = true;
+  updatePaidUi();
+  try {
+    const res = await paintFetch("/api/pixels", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "PAYMENT-SIGNATURE": proof.signature },
+      body: proof.body,
+    });
+    if (res.ok) {
+      await showPainted(res, (JSON.parse(proof.body) as { pixels: PixelInput[] }).pixels);
+    } else {
+      showToast(await readError(res), "err", 5000);
+    }
+  } catch {
+    showToast("Network error. Your payment is kept, try again.", "err", 5000);
+  } finally {
+    isPainting = false;
+    updatePaidUi();
+  }
+}
+
+async function showPainted(res: Response, pixels: PixelInput[]): Promise<void> {
+  const data = (await res.json()) as {
+    placed?: PixelInput[];
+    totalPlaced?: number;
+    online?: number;
+  };
+  if (Array.isArray(data.placed)) {
+    applyPixelUpdates(data.placed);
+  }
+  if (typeof data.totalPlaced === "number") totalPlaced = data.totalPlaced;
+  if (typeof data.online === "number") onlineCount = data.online;
+  updateStatsUi();
+  showToast(
+    pixels.length === 1
+      ? `Painted (${pixels[0].x}, ${pixels[0].y})!`
+      : `Painted ${pixels.length} pixels!`,
+    "ok"
+  );
+}
+
 async function submitPixels(pixels: PixelInput[]): Promise<boolean> {
   if (isPainting || pixels.length === 0) return false;
   isPainting = true;
+  updatePaidUi();
   singlePaintBtn.disabled = true;
   batchPaintBtn.disabled = true;
 
@@ -625,34 +712,11 @@ async function submitPixels(pixels: PixelInput[]): Promise<boolean> {
     }
 
     if (!res.ok) {
-      let msg = `Paint failed (HTTP ${res.status})`;
-      try {
-        const err = (await res.json()) as { error?: string };
-        if (err.error) msg = err.error;
-      } catch {
-        // Fallback message
-      }
-      showToast(msg, "err", 3500);
+      showToast(await readError(res), "err", 3500);
       return false;
     }
 
-    const data = (await res.json()) as {
-      placed?: PixelInput[];
-      totalPlaced?: number;
-      online?: number;
-    };
-    if (Array.isArray(data.placed)) {
-      applyPixelUpdates(data.placed);
-    }
-    if (typeof data.totalPlaced === "number") totalPlaced = data.totalPlaced;
-    if (typeof data.online === "number") onlineCount = data.online;
-    updateStatsUi();
-    showToast(
-      pixels.length === 1
-        ? `Painted (${pixels[0].x}, ${pixels[0].y})!`
-        : `Painted ${pixels.length} pixels!`,
-      "ok"
-    );
+    await showPainted(res, pixels);
     return true;
   } catch (err) {
     const msg = err instanceof Error ? err.message : "Payment cancelled";
@@ -664,6 +728,7 @@ async function submitPixels(pixels: PixelInput[]): Promise<boolean> {
     isPainting = false;
     singlePaintBtn.disabled = false;
     batchPaintBtn.disabled = false;
+    updatePaidUi();
     updateSelectionUi();
   }
 }
@@ -955,6 +1020,8 @@ singleCancelBtn.addEventListener("click", () => {
   updateSelectionUi();
   scheduleRender();
 });
+
+paidRetryBtn.addEventListener("click", () => void retryPaidPaint());
 
 batchUndoBtn.addEventListener("click", () => {
   const keys = Array.from(draftMap.keys());
@@ -1462,11 +1529,6 @@ topupHashForm.addEventListener("submit", (evt) => {
 });
 
 // Live WebSocket sync
-let ws: WebSocket | null = null;
-let wsReconnectDelay = 1000;
-let wsEverConnected = false;
-let wsPingTimer: number | null = null;
-
 async function refreshSnapshot(): Promise<void> {
   const res = await fetch("/api/canvas");
   if (!res.ok) throw new Error(`Canvas fetch failed (${res.status})`);
@@ -1518,60 +1580,32 @@ async function refreshSessionBalance(): Promise<void> {
 
 function connectWebSocket(): void {
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-  const url = `${proto}//${window.location.host}/api/ws`;
-  try {
-    ws = new WebSocket(url);
-  } catch {
-    window.setTimeout(connectWebSocket, wsReconnectDelay);
-    wsReconnectDelay = Math.min(15_000, wsReconnectDelay * 2);
-    return;
-  }
-
-  ws.addEventListener("open", () => {
-    liveDot.classList.add("connected");
-    const wasReconnect = wsEverConnected;
-    wsEverConnected = true;
-    wsReconnectDelay = 1000;
-    if (wasReconnect) {
-      void refreshSnapshot();
-    }
-    if (wsPingTimer !== null) window.clearInterval(wsPingTimer);
-    wsPingTimer = window.setInterval(() => {
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send("ping");
+  openLiveSocket(`${proto}//${window.location.host}/api/ws`, {
+    onOpen(missedUpdates) {
+      liveDot.classList.add("connected");
+      if (missedUpdates) refreshSnapshot().catch(() => {});
+    },
+    onClose() {
+      liveDot.classList.remove("connected");
+    },
+    onMessage(data) {
+      try {
+        const msg = JSON.parse(data) as {
+          type?: string;
+          pixels?: PixelInput[];
+          totalPlaced?: number;
+          online?: number;
+        };
+        if (typeof msg.totalPlaced === "number") totalPlaced = msg.totalPlaced;
+        if (typeof msg.online === "number") onlineCount = msg.online;
+        if (msg.type === "pixels" && Array.isArray(msg.pixels)) {
+          applyPixelUpdates(msg.pixels);
+        }
+        updateStatsUi();
+      } catch {
+        // Ignore malformed frame
       }
-    }, 30_000);
-  });
-
-  ws.addEventListener("message", (evt) => {
-    if (typeof evt.data !== "string") return;
-    try {
-      const msg = JSON.parse(evt.data) as {
-        type?: string;
-        pixels?: PixelInput[];
-        totalPlaced?: number;
-        online?: number;
-      };
-      if (typeof msg.totalPlaced === "number") totalPlaced = msg.totalPlaced;
-      if (typeof msg.online === "number") onlineCount = msg.online;
-      if (msg.type === "pixels" && Array.isArray(msg.pixels)) {
-        applyPixelUpdates(msg.pixels);
-      }
-      updateStatsUi();
-    } catch {
-      // Ignore malformed frame
-    }
-  });
-
-  ws.addEventListener("close", () => {
-    liveDot.classList.remove("connected");
-    if (wsPingTimer !== null) {
-      window.clearInterval(wsPingTimer);
-      wsPingTimer = null;
-    }
-    const delay = wsReconnectDelay;
-    wsReconnectDelay = Math.min(15_000, wsReconnectDelay * 2);
-    window.setTimeout(connectWebSocket, delay);
+    },
   });
 }
 
@@ -1579,6 +1613,7 @@ function connectWebSocket(): void {
 async function init(): Promise<void> {
   buildPalette();
   updateSessionUi();
+  updatePaidUi();
   updateStatsUi();
   resizeCanvas();
   window.addEventListener("resize", resizeCanvas);
