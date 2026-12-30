@@ -1,17 +1,17 @@
 {
   "source": "https://github.com/TruckerMatt/nano402",
-  "commit": "72114405bd07b595f57f13dd66d612753523692e",
+  "commit": "97293c3334d5f4e487a5465cc9416c4e16cd82a8",
   "files": {
     "blake2b.ts": "dd8482096e88a5b218acfa3aebd45bab1f58786073778969ad2f502e1bc6a151",
-    "challenge.ts": "d47cb28578c16a83ca067e17748369e29b9ddb1278cf9380e39fd25ecb0c3b73",
-    "ledger-do.ts": "057459894e538a1d5747837ce1611e0d98013799858105ce3b0ee8f24c4a3dcd",
-    "middleware.ts": "99351cd481e2b3cfe40bbf38e604173b8183e9e0d099f2f3e6ccf14360ed2aca",
-    "rpc.ts": "590948e83ad413c624e68cfe3a03151e11c442f61436cf4d682766c771adbd1d",
-    "session.ts": "7d6a9ffe3c7b28f3bf7c40b232eac4149720c6d56834ceda3b7520ff56cab05e",
-    "sessions-routes.ts": "b24228d25a4f80ec63bab676587342a1593a4c22be83c3645462610d532f392d",
-    "settlement.ts": "6423faf0923218078c6591b300ac85fbc38b21c7a94daf78d1882c735cdebc19",
-    "widget.ts": "17a0d24d27aabf23628f59cb33ab2166ca42699da463c2f89771bdbf1877aba5",
+    "challenge.ts": "dfe31803750031e5de9c8672a72e771165bae137944cff535e930044cff9bb6d",
+    "ledger-do.ts": "e12a3f11873e36c0d76d84ada5e43ce95a72dac68bfa12b4456065a14b10ab74",
+    "middleware.ts": "1b44dba1a30ed8e5f6cbb649306e5180d19f348d341b556ebb9b4ac0eb4a0253",
+    "rpc.ts": "df9b299973cd94c268af7332877badee5d2c2138ede9a03f1909ffcaeab1e280",
+    "session.ts": "7e933c59cef05636caee8824a63b31d98f0231a624299d9f274943a745e94cf5",
+    "sessions-routes.ts": "7eea711b2f13a582a83f9bdb6fdc0600c464f27dccc91663f794d2f11bb63bb8",
+    "settlement.ts": "b6d0f583883a498c02b5343316ff71364348567f6ececd2ab9d615876babbc3a",
+    "widget.ts": "d0e624ce8b087dd8e679498d04f898e621f5a70178a57a40b70171c51f88c9fa",
     "ws-listener.ts": "53c6d433e1dd6dd037ec30cf0595f979ac9d6ecd50e088f12a50aa1125f2795c",
-    "x402.ts": "02fd09378e2f4a3ccc68599272632a0bae01049085278f1a8cf367259938c444"
+    "x402.ts": "47aed83018eb8799e4a1a55958f46694bebaa5ed72cb9e87a19ec7750c8aaee7"
   }
 }

@@ -79,6 +79,7 @@ function hasMatchingHash(hash: string, info: BlockInfoResult): boolean {
   if (
     !c ||
     typeof c !== "object" ||
+    c.type !== "state" ||
     typeof c.account !== "string" ||
     typeof c.previous !== "string" ||
     typeof c.representative !== "string" ||
@@ -104,8 +105,22 @@ function isLegacyBlock(info: BlockInfoResult): boolean {
   return typeof type === "string" && type !== "state";
 }
 
+/** No Nano block is older than this (2014), so an earlier local_timestamp is a broken one. */
+const EARLIEST_TIMESTAMP = 1_388_534_400;
+/** Honest nodes see a new block within seconds of each other. */
+const TIMESTAMP_TOLERANCE_SECONDS = 60;
+
 function parseTimestamp(value: unknown): number {
-  return typeof value === "string" && /^\d{1,12}$/.test(value) ? Number(value) : 0;
+  const ts = typeof value === "string" && /^\d{1,12}$/.test(value) ? Number(value) : 0;
+  return ts >= EARLIEST_TIMESTAMP ? ts : 0;
+}
+
+/** The value that at least `needed` nodes agree on, if there is one. */
+function agreedValue(values: unknown[], needed: number): string | undefined {
+  return values.find(
+    (v): v is string =>
+      typeof v === "string" && values.filter((other) => other === v).length >= needed
+  );
 }
 
 function isRetriableRpcPayloadError(
@@ -158,7 +173,8 @@ export class HttpNanoRpcClient implements NanoRpcClient {
 
   private async postJson<T extends { error?: string }>(
     body: Record<string, unknown>,
-    urls: string[] = this.rpcUrls
+    urls: string[] = this.rpcUrls,
+    cancel?: AbortSignal
   ): Promise<T> {
     let lastError = "RPC request failed";
 
@@ -167,6 +183,8 @@ export class HttpNanoRpcClient implements NanoRpcClient {
       const hasFallback = i < urls.length - 1;
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+      const onCancel = () => controller.abort();
+      cancel?.addEventListener("abort", onCancel, { once: true });
 
       try {
         const res = await this.fetchImpl(targetUrl, {
@@ -237,6 +255,7 @@ export class HttpNanoRpcClient implements NanoRpcClient {
         return { error: lastError } as T;
       } finally {
         clearTimeout(timer);
+        cancel?.removeEventListener("abort", onCancel);
       }
     }
 
@@ -257,22 +276,35 @@ export class HttpNanoRpcClient implements NanoRpcClient {
     let rejection: string | undefined;
     let unknown: string | undefined;
 
-    // Rebroadcasting the identical block to the next node is always safe.
-    for (const url of this.rpcUrls) {
+    /** Final answer of this node, or null if another one may still have a better one. */
+    const offer = async (url: string): Promise<ProcessResult | null> => {
       const res = await this.postJson<ProcessResult>(body, [url]);
       if (typeof res.hash === "string" && !res.error) {
         if (localHash !== null && res.hash.toUpperCase() === localHash) {
           return { hash: localHash };
         }
         unknown = "Node returned an unexpected block hash";
-        continue;
+        return null;
       }
       const error =
         typeof res.error === "string" ? res.error : "Node did not return a block hash";
       if (ALREADY_EXISTS_RE.test(error)) return { error };
       if (DEFINITIVE_REJECTION_RE.test(error)) rejection = error;
       else unknown = error;
-    }
+      return null;
+    };
+
+    // Every node gets the block, since one that says it has it may be wrong. Offering the
+    // identical block several times is always safe. The first final answer counts.
+    const final = await new Promise<ProcessResult | null>((resolve) => {
+      const offers = this.rpcUrls.map((url) =>
+        offer(url).then((result) => {
+          if (result) resolve(result);
+        })
+      );
+      void Promise.all(offers).then(() => resolve(null));
+    });
+    if (final) return final;
 
     if (unknown !== undefined) return { error: unknown };
     return { error: rejection ?? "Block broadcast failed", rejected: true };
@@ -285,21 +317,46 @@ export class HttpNanoRpcClient implements NanoRpcClient {
       return this.postJson<BlockInfoResult>(body);
     }
 
-    const answers = await Promise.all(
-      this.rpcUrls.map((url) => this.postJson<BlockInfoResult>(body, [url]))
-    );
-    const verified = answers.filter((a) => !a.error && hasMatchingHash(normalized, a));
+    // Return as soon as the nodes that did answer settle it, so one hanging node costs nothing.
+    const cancel = new AbortController();
+    const answers: BlockInfoResult[] = [];
+    return new Promise<BlockInfoResult>((resolve) => {
+      for (const url of this.rpcUrls) {
+        void this.postJson<BlockInfoResult>(body, [url], cancel.signal).then((answer) => {
+          if (cancel.signal.aborted) return;
+          answers.push(answer);
+          const pending = this.rpcUrls.length - answers.length;
+          const result = this.combineBlockInfo(normalized, answers, pending);
+          if (!result) return;
+          resolve(result);
+          cancel.abort();
+        });
+      }
+    });
+  }
 
-    if (verified.length < this.minAgreement) {
+  /** The common answer of the nodes, or null while the pending ones could still change it. */
+  private combineBlockInfo(
+    hash: string,
+    answers: BlockInfoResult[],
+    pending: number
+  ): BlockInfoResult | null {
+    const needed = this.minAgreement;
+    const verified = answers.filter((a) => !a.error && hasMatchingHash(hash, a));
+
+    if (verified.length < needed) {
+      if (verified.length + pending >= needed) return null;
       // Legacy blocks cannot be hash-verified here; pass one on so callers can refuse it clearly.
       const legacy = answers.filter((a) => !a.error && isLegacyBlock(a));
-      if (verified.length === 0 && legacy.length >= this.minAgreement) return legacy[0];
+      if (verified.length === 0 && legacy.length >= needed) return legacy[0];
       const notFound = answers.filter(
         (a) => typeof a.error === "string" && /block not found/i.test(a.error)
       );
-      if (notFound.length === answers.length) return { error: "Block not found" };
+      if (verified.length === 0 && notFound.length >= needed) {
+        return { error: "Block not found" };
+      }
       return {
-        error: `Only ${verified.length} of ${this.rpcUrls.length} RPC nodes returned this block (need ${this.minAgreement})${
+        error: `Only ${verified.length} of ${this.rpcUrls.length} RPC nodes returned this block (need ${needed})${
           notFound.length > 0 ? "; block not found on the others" : ""
         }`,
       };
@@ -307,27 +364,51 @@ export class HttpNanoRpcClient implements NanoRpcClient {
 
     const confirming = verified.filter(
       (a) => a.confirmed === true || a.confirmed === "true"
+    ).length;
+    if (confirming < needed && confirming + pending >= needed) return null;
+
+    const timestamp = this.combineTimestamps(
+      verified.map((a) => parseTimestamp(a.local_timestamp)).filter((ts) => ts > 0),
+      pending
     );
-    const isConfirmed = confirming.length >= this.minAgreement;
-    // The oldest sighting wins, so one node cannot make an old payment look new.
-    const timestamps = verified
-      .map((a) => parseTimestamp(a.local_timestamp))
-      .filter((ts) => ts > 0);
-    const contents = verified[0].contents!;
-    const notSend = verified.find(
-      (a) => a.subtype !== undefined && a.subtype !== "send"
-    );
+    if (timestamp === null) return null;
+
+    const { account, previous, representative, balance, link, signature, work } =
+      verified[0].contents!;
     return {
-      block_account: contents.account,
-      balance: contents.balance,
-      amount: verified[0].amount,
-      height: verified[0].height,
-      subtype: notSend ? notSend.subtype : verified[0].subtype,
-      confirmed: isConfirmed ? "true" : "false",
-      local_timestamp:
-        timestamps.length > 0 ? String(Math.min(...timestamps)) : undefined,
-      contents,
+      block_account: account,
+      balance,
+      // Unproven claims, passed on only when enough nodes make the same one.
+      amount: agreedValue(verified.map((a) => a.amount), needed),
+      height: agreedValue(verified.map((a) => a.height), needed),
+      subtype: agreedValue(verified.map((a) => a.subtype), needed),
+      confirmed: confirming >= needed ? "true" : "false",
+      local_timestamp: timestamp,
+      contents: { type: "state", account, previous, representative, balance, link, signature, work },
     };
+  }
+
+  /**
+   * When the block was first seen: the minAgreement-th oldest claim, so that one node can make a
+   * payment look neither older nor newer than it is. That needs a claim more than minAgreement
+   * when they differ. Without it there is no majority: the timestamp is left out (callers then
+   * ask for a retry), or, if no further node exists, the oldest counts, which can only refuse.
+   */
+  private combineTimestamps(claims: number[], pending: number): string | undefined | null {
+    const needed = this.minAgreement;
+    if (claims.length < needed) {
+      return claims.length + pending >= needed ? null : undefined;
+    }
+    const sorted = [...claims].sort((a, b) => a - b);
+    const candidate = sorted[needed - 1];
+    if (
+      claims.length > needed ||
+      candidate - sorted[0] <= TIMESTAMP_TOLERANCE_SECONDS
+    ) {
+      return String(candidate);
+    }
+    if (pending > 0) return null;
+    return this.rpcUrls.length > needed ? undefined : String(sorted[0]);
   }
 }
 
