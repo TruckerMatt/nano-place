@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { signChallengeToken, type StatelessChallengePayload } from "../src/nano402/challenge";
 import { createDurableObjectLedgerClient, Nano402Ledger, type LedgerClient } from "../src/nano402/ledger-do";
 import { signSessionToken } from "../src/nano402/session";
 import { xnoToRaw } from "../src/nano402/x402";
@@ -119,6 +120,33 @@ describe("nano402's resume and nano-place's resume together", () => {
     h.state.down = true;
     await h.paint(headers);
     h.state.down = false;
+    expect((await h.paint(headers)).status).toBe(201);
+  });
+
+  it("do not paint with someone else's top-up and a guessable amount from the first release", async () => {
+    const h = createApp();
+    const { token, proof } = await h.challenge();
+    const payload = JSON.parse(atob(token.split(".")[0].replace(/-/g, "+").replace(/_/g, "/")));
+    // The first release added 1 to 99 times 10^24 raw to the price.
+    const amount = (PRICE + 42n * 10n ** 24n).toString();
+    const oldToken = await signChallengeToken({ ...(payload as StatelessChallengePayload), a: amount }, SECRET);
+    const hash = seedConfirmedBlock(h.rpc, amount, NOW);
+    await h.ledger.creditFromBlock({ hash, sessionId: "someone-else", amountRaw: amount });
+    const res = await h.paint(proof(hash, { token: oldToken, amount }));
+    expect(res.status).toBe(409);
+    expect(await h.pixel(1)).toBe(0);
+  });
+
+  it("do not paint more pixels than were paid for", async () => {
+    const h = createApp();
+    const { amount, proof } = await h.challenge();
+    const headers = proof(seedConfirmedBlock(h.rpc, amount, NOW));
+    h.state.down = true;
+    await h.paint(headers);
+    h.state.down = false;
+    const pixels = [1, 2, 3].map((x) => ({ x, y: 1, c: 20 }));
+    expect((await h.paintBody({ pixels }, headers)).status).not.toBe(201);
+    for (const { x } of pixels) expect(await h.pixel(x)).toBe(0);
     expect((await h.paint(headers)).status).toBe(201);
   });
 

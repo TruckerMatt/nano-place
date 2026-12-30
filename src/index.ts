@@ -28,6 +28,7 @@ import {
   CANVAS_WIDTH,
   MAX_BATCH_PIXELS,
   PIXEL_PRICE_XNO,
+  PROOF_LIFETIME_SECONDS,
   isValidPixelCoordParam,
   priceXnoForPixelCount,
   validatePixelBatch,
@@ -83,12 +84,9 @@ const TOPUP_RESOURCE = "POST session:topup";
 const CHECK_GRACE_SECONDS = 300;
 const INVOICE_SECONDS = 120;
 const TOPUP_INTENT_SECONDS = 300;
-/**
- * A paid invoice can be handed in, or painted again if nothing was painted, for this long after
- * it was issued. Not longer: redeemed blocks recorded by the first release are forgotten then.
- */
-const PROOF_LIFETIME_SECONDS = 3600;
 const RESUME_GRACE_SECONDS = PROOF_LIFETIME_SECONDS - INVOICE_SECONDS;
+/** The first release's amounts were multiples of this, with only 99 different values each. */
+const GUESSABLE_AMOUNT_UNIT = 10n ** 24n;
 /** The example value that this repository used to ship; nano402 does not know it. */
 const OLD_EXAMPLE_SECRET_RE = /^replace-with/i;
 const SESSION_TTL_SECONDS = 30 * 86_400;
@@ -710,6 +708,8 @@ export function createNanoPlaceApp(overrides: NanoPlaceAppOverrides = {}) {
       RESUME_GRACE_SECONDS
     );
     if (!challenge?.ex) return next();
+    // Someone else's payment, even a top-up, can have the same guessable amount.
+    if (BigInt(challenge.a) % GUESSABLE_AMOUNT_UNIT === 0n) return next();
     if (BigInt(challenge.a) < xnoToRaw(priceXnoForPixelCount(pixels.length))) return next();
 
     const unavailable = () => {
@@ -790,11 +790,13 @@ export function createNanoPlaceApp(overrides: NanoPlaceAppOverrides = {}) {
     async (c) => {
       const pixels = c.get("pixelBatch")!;
       const payment = c.get("nano402Payment");
-      const stub = getCanvas(c.env);
       const ledger = getLedger(c.env);
-      if (!stub) {
+      if (!getCanvas(c.env)) {
         return c.json({ error: "Server misconfigured: missing CANVAS_DO binding" }, 500);
       }
+      // A stub stays broken once its Durable Object was reset, so each attempt gets a new one.
+      const askCanvas = (path: string, init: RequestInit) =>
+        getCanvas(c.env)!.fetch(`https://canvas${path}`, init);
 
       const idempotencyKey =
         payment?.transaction ??
@@ -816,7 +818,7 @@ export function createNanoPlaceApp(overrides: NanoPlaceAppOverrides = {}) {
           await new Promise((r) => setTimeout(r, delay));
         }
         try {
-          const res = await stub.fetch("https://canvas/paint", {
+          const res = await askCanvas("/paint", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: paintBody,
@@ -847,8 +849,8 @@ export function createNanoPlaceApp(overrides: NanoPlaceAppOverrides = {}) {
         for (const delay of retryDelays) {
           if (delay > 0) await new Promise((r) => setTimeout(r, delay));
           try {
-            const res = await stub.fetch(
-              `https://canvas/cancel?key=${encodeURIComponent(idempotencyKey)}`,
+            const res = await askCanvas(
+              `/cancel?key=${encodeURIComponent(idempotencyKey)}`,
               { method: "POST" }
             );
             if (!res.ok) continue;

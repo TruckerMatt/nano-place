@@ -60,39 +60,54 @@ export function createApp(options: { fetchImpl?: typeof fetch; secret?: string |
     ledger,
     nowSeconds: () => state.now,
     fetchImpl: options.fetchImpl,
-    canvasStub: {
-      async fetch(input: RequestInfo | URL, init?: RequestInit) {
-        if (state.failCancels > 0 && String(input).includes("/cancel")) {
-          state.failCancels--;
-          throw new Error("canvas down");
-        }
-        if (state.down) throw new Error("canvas down");
-        const req = new Request(input as string, init);
-        const res = await real.canvas.fetch(req);
-        if (state.loseReplies && new URL(req.url).pathname === "/paint") throw new Error("reply lost");
-        if (state.breakReplies && new URL(req.url).pathname === "/paint") return new Response("{", res);
-        if (new URL(req.url).pathname === "/snapshot") {
-          const bytes = await res.arrayBuffer();
-          state.snapshotBytes += bytes.byteLength;
-          return new Response(res.status === 304 ? null : bytes, res);
-        }
-        return res;
-      },
-    },
   });
+  const canvasFetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    if (state.failCancels > 0 && String(input).includes("/cancel")) {
+      state.failCancels--;
+      throw new Error("canvas down");
+    }
+    if (state.down) throw new Error("canvas down");
+    const req = new Request(input as string, init);
+    const res = await real.canvas.fetch(req);
+    if (state.loseReplies && new URL(req.url).pathname === "/paint") throw new Error("reply lost");
+    if (state.breakReplies && new URL(req.url).pathname === "/paint") return new Response("{", res);
+    if (new URL(req.url).pathname === "/snapshot") {
+      const bytes = await res.arrayBuffer();
+      state.snapshotBytes += bytes.byteLength;
+      return new Response(res.status === 304 ? null : bytes, res);
+    }
+    return res;
+  };
+  /** Like a real stub, it keeps failing after its first error. */
+  const makeStub = () => {
+    let broken = false;
+    return {
+      fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (broken) throw new Error("stub broken");
+        try {
+          return await canvasFetch(input, init);
+        } catch (err) {
+          broken = true;
+          throw err;
+        }
+      },
+    };
+  };
   const env = {
     NANO_RPC_URL: "https://mock-rpc.local",
     NANO_NETWORK: "nano:mainnet",
     MERCHANT_NANO_ADDRESS: MERCHANT,
+    CANVAS_DO: { idFromName: () => "global", get: makeStub },
     SESSION_SECRET: options.secret === null ? undefined : options.secret ?? SECRET,
   } as unknown as Bindings;
-  const paint = (headers: Record<string, string> = {}, x = 1) =>
+  const paint = (headers: Record<string, string> = {}, x = 1) => paintBody({ x, y: 1, c: 20 }, headers);
+  const paintBody = (body: unknown, headers: Record<string, string> = {}) =>
     app.request(
       "/api/pixels",
       {
         method: "POST",
         headers: { "Content-Type": "application/json", ...headers },
-        body: JSON.stringify({ x, y: 1, c: 20 }),
+        body: JSON.stringify(body),
       },
       env
     );
@@ -101,11 +116,15 @@ export function createApp(options: { fetchImpl?: typeof fetch; secret?: string |
     if (!decoded.ok) throw new Error("no challenge");
     const accepted = decoded.value.accepts[0];
     const token = accepted.extra?.challengeId as string;
-    const proof = (hash: string) => ({
+    const proof = (hash: string, other: { token?: string; amount?: string } = {}) => ({
       "PAYMENT-SIGNATURE": encodeBase64Json({
         x402Version: 2,
-        accepted,
-        payload: { hash, challengeId: token },
+        accepted: {
+          ...accepted,
+          amount: other.amount ?? accepted.amount,
+          extra: { ...accepted.extra, challengeId: other.token ?? token },
+        },
+        payload: { hash, challengeId: other.token ?? token },
         resource: decoded.value.resource,
       }),
     });
@@ -115,5 +134,5 @@ export function createApp(options: { fetchImpl?: typeof fetch; secret?: string |
     ((await (await real.canvas.fetch(new Request(`https://canvas/pixel?x=${x}&y=1`))).json()) as {
       color: number;
     }).color;
-  return { ...real, app, env, rpc, ledger, state, paint, challenge, pixel };
+  return { ...real, app, env, rpc, ledger, state, paint, paintBody, challenge, pixel };
 }
