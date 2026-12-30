@@ -15,6 +15,7 @@
     "deploy": "wrangler deploy",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
+    "check:nano402": "node scripts/nano402.mjs check",
     "check:worker": "npm run build && wrangler deploy --dry-run"
   },
   "dependencies": {
