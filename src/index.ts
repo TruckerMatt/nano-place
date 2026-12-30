@@ -7,13 +7,19 @@ import {
   Nano402Ledger,
   type LedgerClient,
 } from "./nano402/ledger-do";
+import { verifyChallengeToken, type StatelessChallengePayload } from "./nano402/challenge";
 import { nano402, type Nano402PaymentContext } from "./nano402/middleware";
-import type { NanoRpcClient } from "./nano402/rpc";
+import { getDefaultMockRpc, HttpNanoRpcClient, type NanoRpcClient } from "./nano402/rpc";
 import { createNano402SessionRoutes } from "./nano402/sessions-routes";
 import {
+  decodePaymentSignature,
+  encodePaymentResponse,
   isValidBlockHash,
   isValidNanoAddress,
   normalizeNanoAddress,
+  resolveCandidateBlockHash,
+  verifyAndSettleNanoPayment,
+  xnoToRaw,
   type NanoNetwork,
 } from "./nano402/x402";
 import {
@@ -45,6 +51,8 @@ export type Bindings = {
 type Variables = {
   nano402Payment?: Nano402PaymentContext;
   pixelBatch?: PixelInput[];
+  /** Set when an earlier payment is used again because its pixels were never painted. */
+  resumedPayment?: boolean;
 };
 
 export interface NanoPlaceAppOverrides {
@@ -63,10 +71,17 @@ const RETRIABLE_CHECK_RPC_ERROR_RE =
 
 const MIN_TOPUP_XNO = "0.0005";
 const MAX_PIXEL_BODY_BYTES = 16_384;
-const MAX_BLOCK_INFO_LOOKUPS_PER_CHECK = 8;
+/** Amounts are unique, so more than one candidate block is already unusual. */
+const MAX_BLOCK_INFO_LOOKUPS_PER_CHECK = 3;
+/** Carries the challenge or top-up intent token to /api/check-payment, out of URLs and logs. */
+const CHALLENGE_HEADER = "X-Nano402-Challenge";
+const PIXELS_RESOURCE = "POST /api/pixels";
+const TOPUP_RESOURCE = "POST session:topup";
+const CHECK_GRACE_SECONDS = 300;
+/** How long a buyer can use a payment again whose pixels were never painted. */
+const RESUME_GRACE_SECONDS = 3600;
+const SESSION_TTL_SECONDS = 30 * 86_400;
 const CHECK_CACHE_TTL_MS = 2_500;
-const CHECK_SINCE_MAX_AGE_SECONDS = 600;
-const CHECK_SINCE_MAX_FUTURE_SECONDS = 60;
 
 async function postNanoRpc(
   fetchFn: typeof fetch,
@@ -134,6 +149,42 @@ export function createNanoPlaceApp(overrides: NanoPlaceAppOverrides = {}) {
     return null;
   };
 
+  const getRpc = (env: Bindings): NanoRpcClient | null => {
+    if (overrides.rpcClient) return overrides.rpcClient;
+    if (env.NANO_RPC_MODE === "mock") return getDefaultMockRpc();
+    return env.NANO_RPC_URL ? new HttpNanoRpcClient(env.NANO_RPC_URL) : null;
+  };
+
+  const getNowSeconds = (): number =>
+    overrides.nowSeconds ? overrides.nowSeconds() : Math.floor(Date.now() / 1000);
+
+  /** Returns the claims of a token that this server signed for one of `resources`. */
+  async function readChallenge(
+    env: Bindings,
+    token: string,
+    resources: string[],
+    graceSeconds: number
+  ): Promise<StatelessChallengePayload | null> {
+    for (const secret of [env.CHALLENGE_SECRET, env.SESSION_SECRET]) {
+      if (!secret) continue;
+      for (const resource of resources) {
+        const result = await verifyChallengeToken(token, secret, {
+          resource,
+          payTo: env.MERCHANT_NANO_ADDRESS,
+          network: env.NANO_NETWORK ?? "nano:mainnet",
+          nowSeconds: getNowSeconds(),
+          graceSeconds,
+        });
+        if (result.valid) return result.payload;
+      }
+    }
+    return null;
+  }
+
+  // The last snapshot this isolate saw. The Durable Object confirms on each request that it is
+  // still current, so visitors never get an old canvas but the 1 MB copy is rarely repeated.
+  let snapshot: { etag: string; bytes: ArrayBuffer } | null = null;
+
   const corsMiddleware = cors({
     origin: "*",
     exposeHeaders: [
@@ -142,7 +193,7 @@ export function createNanoPlaceApp(overrides: NanoPlaceAppOverrides = {}) {
       "X-Nano402-Balance-Raw",
       "Retry-After",
     ],
-    allowHeaders: ["Content-Type", "Authorization", "PAYMENT-SIGNATURE"],
+    allowHeaders: ["Content-Type", "Authorization", "PAYMENT-SIGNATURE", CHALLENGE_HEADER],
   });
 
   // Skip CORS only on /api/ws so Hono never reconstructs a 101 Response (which breaks workerd).
@@ -203,18 +254,34 @@ export function createNanoPlaceApp(overrides: NanoPlaceAppOverrides = {}) {
     if (!stub) {
       return c.json({ error: "Server misconfigured: missing CANVAS_DO binding" }, 500);
     }
-    const res = await stub.fetch("https://canvas/snapshot");
-    if (!res.ok) {
+    const known = snapshot;
+    const res = await stub.fetch(
+      "https://canvas/snapshot",
+      known ? { headers: { "If-None-Match": known.etag } } : undefined
+    );
+    let bytes: ArrayBuffer;
+    let etag: string | null;
+    if (known && res.status === 304) {
+      ({ bytes, etag } = known);
+    } else if (res.ok) {
+      bytes = await res.arrayBuffer();
+      etag = res.headers.get("ETag");
+      if (etag) snapshot = { etag, bytes };
+    } else {
       return c.json({ error: "Failed to load canvas snapshot" }, 502);
     }
-    const bytes = await res.arrayBuffer();
+    const headers: Record<string, string> = {
+      // Browsers keep a copy but ask every time whether it is still current.
+      "Cache-Control": "no-cache",
+      "X-Content-Type-Options": "nosniff",
+      ...(etag ? { ETag: etag } : {}),
+    };
+    if (etag && c.req.header("If-None-Match") === etag) {
+      return new Response(null, { status: 304, headers });
+    }
     return new Response(bytes, {
       status: 200,
-      headers: {
-        "Content-Type": "application/octet-stream",
-        "Cache-Control": "no-store",
-        "X-Content-Type-Options": "nosniff",
-      },
+      headers: { ...headers, "Content-Type": "application/octet-stream" },
     });
   });
 
@@ -276,10 +343,11 @@ export function createNanoPlaceApp(overrides: NanoPlaceAppOverrides = {}) {
     }
     const origin = c.req.header("Origin");
     const reqUrl = new URL(c.req.url);
-    if (origin) {
+    {
+      // Browsers always send Origin here, so a request without it is not our page.
       let allowed = false;
       try {
-        const originUrl = new URL(origin);
+        const originUrl = new URL(origin ?? "");
         const isLocalReq =
           reqUrl.hostname === "localhost" || reqUrl.hostname === "127.0.0.1";
         const isLocalOrigin =
@@ -356,35 +424,6 @@ export function createNanoPlaceApp(overrides: NanoPlaceAppOverrides = {}) {
 
   app.get("/api/check-payment", async (c) => {
     c.header("Cache-Control", "no-store");
-    const amount = c.req.query("amount") ?? "";
-    if (!/^\d{1,39}$/.test(amount) || BigInt(amount) <= 0n) {
-      return c.json(
-        { error: "Invalid amount parameter (expected positive raw integer)" },
-        400
-      );
-    }
-
-    const nowSec = overrides.nowSeconds
-      ? overrides.nowSeconds()
-      : Math.floor(Date.now() / 1000);
-    const minSince = Math.max(0, nowSec - CHECK_SINCE_MAX_AGE_SECONDS);
-    const maxSince = nowSec + CHECK_SINCE_MAX_FUTURE_SECONDS;
-    const sinceRaw = c.req.query("since");
-    let since = nowSec - 180;
-    if (sinceRaw !== undefined && sinceRaw !== "") {
-      if (!/^\d{1,12}$/.test(sinceRaw)) {
-        return c.json(
-          { error: "Invalid since parameter (expected unix seconds)" },
-          400
-        );
-      }
-      const parsed = Number(sinceRaw);
-      if (!Number.isSafeInteger(parsed) || parsed < 0) {
-        return c.json({ error: "Invalid since parameter" }, 400);
-      }
-      since = Math.max(minSince, Math.min(maxSince, parsed));
-    }
-
     const merchantRaw = c.env.MERCHANT_NANO_ADDRESS;
     if (!isValidNanoAddress(merchantRaw)) {
       return c.json(
@@ -399,6 +438,24 @@ export function createNanoPlaceApp(overrides: NanoPlaceAppOverrides = {}) {
         500
       );
     }
+
+    // Only the holder of the signed challenge may learn which block paid it. The amount and the
+    // start time come from the challenge, so nobody can look for other people's payments.
+    const token = c.req.header(CHALLENGE_HEADER)?.trim();
+    const challenge = token
+      ? await readChallenge(c.env, token, [PIXELS_RESOURCE, TOPUP_RESOURCE], CHECK_GRACE_SECONDS)
+      : null;
+    if (!challenge?.ex) {
+      return c.json(
+        {
+          error: `A valid payment challenge is required in the ${CHALLENGE_HEADER} header`,
+          code: "CHALLENGE_REQUIRED",
+        },
+        401
+      );
+    }
+    const amount = challenge.a;
+    const since = challenge.iat;
 
     const merchant = normalizeNanoAddress(merchantRaw);
     let blockInfoLookups = 0;
@@ -424,7 +481,7 @@ export function createNanoPlaceApp(overrides: NanoPlaceAppOverrides = {}) {
           if (await ledger.isBlockClaimed(normalizedHash)) continue;
           if (blockInfoLookups >= MAX_BLOCK_INFO_LOOKUPS_PER_CHECK) break;
           blockInfoLookups++;
-          const blockInfo = await postNanoRpc(fetchFn, c.env.NANO_RPC_URL, {
+          const blockInfo = await cachedPostNanoRpc(c.env.NANO_RPC_URL, `block:${normalizedHash}`, {
             action: "block_info",
             json_block: "true",
             hash: normalizedHash,
@@ -487,7 +544,7 @@ export function createNanoPlaceApp(overrides: NanoPlaceAppOverrides = {}) {
         ) {
           if (blockInfoLookups >= MAX_BLOCK_INFO_LOOKUPS_PER_CHECK) break;
           blockInfoLookups++;
-          const info = await postNanoRpc(fetchFn, c.env.NANO_RPC_URL, {
+          const info = await cachedPostNanoRpc(c.env.NANO_RPC_URL, `block:${entry.hash.toUpperCase()}`, {
             action: "block_info",
             json_block: "true",
             hash: entry.hash.toUpperCase(),
@@ -518,7 +575,7 @@ export function createNanoPlaceApp(overrides: NanoPlaceAppOverrides = {}) {
     "/api/sessions",
     createNano402SessionRoutes({
       minTopupXno: MIN_TOPUP_XNO,
-      uniqueInvoiceMode: "wallet",
+      sessionTtlSeconds: SESSION_TTL_SECONDS,
       rpcClient: overrides.rpcClient,
       ledger: overrides.ledger,
       nowSeconds: overrides.nowSeconds,
@@ -533,7 +590,6 @@ export function createNanoPlaceApp(overrides: NanoPlaceAppOverrides = {}) {
     const mw = nano402({
       priceXno: priceXnoForPixelCount(count),
       maxTimeoutSeconds: 120,
-      uniqueInvoiceMode: "wallet",
       description:
         count === 1
           ? "Paint 1 pixel on NanoPlace"
@@ -584,6 +640,91 @@ export function createNanoPlaceApp(overrides: NanoPlaceAppOverrides = {}) {
     return next();
   };
 
+  /**
+   * A payment is redeemed before its pixels are painted. If painting then failed, the same
+   * proof may paint once more: the block is claimed, the canvas has no paint for it, and the
+   * caller holds the signed challenge whose unique amount the block paid.
+   */
+  const resumePaidPaintMiddleware: MiddlewareHandler<{
+    Bindings: Bindings;
+    Variables: Variables;
+  }> = async (c, next) => {
+    const header = c.req.header("PAYMENT-SIGNATURE");
+    const pixels = c.get("pixelBatch");
+    const stub = getCanvas(c.env);
+    const ledger = getLedger(c.env);
+    const rpc = getRpc(c.env);
+    if (!header || !pixels || !stub || !ledger || !rpc) return next();
+    const decoded = decodePaymentSignature(header);
+    if (!decoded.ok) return next();
+    const { accepted, payload } = decoded.value;
+    const hash = resolveCandidateBlockHash(payload)?.toUpperCase();
+    const token = payload.challengeId ?? accepted.extra?.challengeId;
+    if (!hash || typeof token !== "string") return next();
+    if (!(await ledger.isBlockClaimed(hash))) return next();
+
+    const challenge = await readChallenge(
+      c.env,
+      token.trim(),
+      [PIXELS_RESOURCE],
+      RESUME_GRACE_SECONDS
+    );
+    if (!challenge?.ex) return next();
+    if (BigInt(challenge.a) < xnoToRaw(priceXnoForPixelCount(pixels.length))) return next();
+
+    const unavailable = () => {
+      c.header("Retry-After", "5");
+      return c.json(
+        {
+          error: "Your payment was received but not painted yet. Try again with the same payment.",
+          transaction: hash,
+        },
+        503
+      );
+    };
+    try {
+      const res = await stub.fetch(`https://canvas/op?key=${hash}`);
+      if (!res.ok) return unavailable();
+      if (((await res.json()) as { painted?: unknown }).painted !== false) {
+        return c.json({ error: "This payment has already been used to paint" }, 409);
+      }
+    } catch {
+      return unavailable();
+    }
+
+    // Look the block up only by hash: a signed block in the proof must never be sent again.
+    const verified = await verifyAndSettleNanoPayment(
+      rpc,
+      { hash },
+      {
+        expectedPayTo: normalizeNanoAddress(c.env.MERCHANT_NANO_ADDRESS),
+        expectedRawAmount: BigInt(challenge.a),
+        exactAmount: true,
+        minBlockTimestamp: challenge.iat,
+        maxBlockAgeSeconds: challenge.exp - challenge.iat + RESUME_GRACE_SECONDS + 120,
+        strictTimestamp: true,
+        nowSeconds: getNowSeconds,
+      }
+    );
+    if (!verified.valid) {
+      return verified.code === "RPC_ERROR" ? unavailable() : next();
+    }
+    const network = c.env.NANO_NETWORK ?? "nano:mainnet";
+    c.set("nano402Payment", {
+      method: "x402",
+      transaction: hash,
+      payer: verified.payer,
+      amountRaw: challenge.a,
+      network,
+    });
+    c.set("resumedPayment", true);
+    c.header(
+      "PAYMENT-RESPONSE",
+      encodePaymentResponse({ success: true, transaction: hash, network, payer: verified.payer })
+    );
+    return next();
+  };
+
   const dynamicPaywallMiddleware: MiddlewareHandler<{
     Bindings: Bindings;
     Variables: Variables;
@@ -592,6 +733,11 @@ export function createNanoPlaceApp(overrides: NanoPlaceAppOverrides = {}) {
     if (!pixels || pixels.length < 1) {
       return c.json({ error: "Missing validated pixel batch" }, 400);
     }
+    // Without a canvas nothing can be painted, so do not take a payment.
+    if (!getCanvas(c.env)) {
+      return c.json({ error: "Server misconfigured: missing CANVAS_DO binding" }, 500);
+    }
+    if (c.get("resumedPayment")) return next();
     const paywall = getBatchPaywall(pixels.length);
     return paywall(c, next);
   };
@@ -599,6 +745,7 @@ export function createNanoPlaceApp(overrides: NanoPlaceAppOverrides = {}) {
   app.post(
     "/api/pixels",
     validateBatchMiddleware,
+    resumePaidPaintMiddleware,
     dynamicPaywallMiddleware,
     async (c) => {
       const pixels = c.get("pixelBatch")!;
@@ -606,10 +753,6 @@ export function createNanoPlaceApp(overrides: NanoPlaceAppOverrides = {}) {
       const stub = getCanvas(c.env);
       const ledger = getLedger(c.env);
       if (!stub) {
-        c.res.headers.delete("PAYMENT-RESPONSE");
-        if (payment?.method === "session" && payment.sessionId && payment.amountRaw && ledger) {
-          await ledger.credit(payment.sessionId, payment.amountRaw);
-        }
         return c.json({ error: "Server misconfigured: missing CANVAS_DO binding" }, 500);
       }
 
@@ -650,6 +793,32 @@ export function createNanoPlaceApp(overrides: NanoPlaceAppOverrides = {}) {
         }
       }
 
+      if (!paintRes && payment?.method === "session" && idempotencyKey) {
+        // Unclear whether it was painted: let the canvas decide before giving money back.
+        try {
+          const res = await stub.fetch(
+            `https://canvas/cancel?key=${encodeURIComponent(idempotencyKey)}`,
+            { method: "POST" }
+          );
+          if (res.ok) {
+            const outcome = (await res.json()) as {
+              painted?: boolean;
+              totalPlaced?: number;
+              online?: number;
+            };
+            if (outcome.painted === true) {
+              paintRes = Response.json({
+                placed: pixels,
+                totalPlaced: outcome.totalPlaced,
+                online: outcome.online,
+              });
+            }
+          }
+        } catch {
+          // Canvas unreachable: refund below.
+        }
+      }
+
       if (!paintRes) {
         // Never emit a PAYMENT-RESPONSE success header on a failed paint response.
         c.res.headers.delete("PAYMENT-RESPONSE");
@@ -663,15 +832,19 @@ export function createNanoPlaceApp(overrides: NanoPlaceAppOverrides = {}) {
             refunded = false;
           }
         }
+        if (!refunded) c.header("Retry-After", "5");
         return c.json(
           {
             error: refunded
               ? "Canvas temporarily unavailable; prepaid session refunded"
-              : "Canvas temporarily unavailable; payment recorded",
+              : payment?.method === "session"
+                ? "Canvas temporarily unavailable"
+                : "Your payment was received but not painted yet. Try again with the same payment within an hour.",
             refunded,
             transaction: payment?.transaction ?? null,
           },
-          nonRetriableStatus ? 400 : 503
+          // Not a 5xx once refunded: nano402 gives the money back itself on 5xx answers.
+          refunded ? 424 : nonRetriableStatus ? 400 : 503
         );
       }
 

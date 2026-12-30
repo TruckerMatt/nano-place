@@ -176,7 +176,8 @@
 
         <p class="modal-desc">
           Top up once to paint instantly with <strong>0ms latency</strong> — no wallet popup per pixel.
-          Unused credits stay on your browser session token.
+          Unused credits belong to a session token in this browser, valid for 30 days. Clearing it, or
+          letting it expire, can lose the balance.
         </p>
 
         <div class="session-balance-box">
@@ -189,6 +190,7 @@
             Clear
           </button>
         </div>
+        <p class="modal-desc" id="modal-session-expiry" hidden></p>
 
         <div class="preset-row">
           <button type="button" class="preset-btn" data-amount="0.001">
@@ -236,6 +238,10 @@
             <a id="topup-wallet-link" href="#" class="btn-blue">Open in Nano Wallet</a>
             <button id="topup-copy-amt-btn" type="button" class="btn-ghost">Copy Exact Amount</button>
           </div>
+          <p class="modal-desc">
+            Use the button, link or QR code: the amount must match to the last digit. A wallet that rounds
+            it to 6 decimals will not be recognized.
+          </p>
 
           <p class="topup-status" id="topup-status">Waiting for payment…</p>
 

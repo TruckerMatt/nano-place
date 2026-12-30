@@ -11,6 +11,7 @@ import {
   priceXnoForPixelCount,
   type PixelInput,
 } from "../palette";
+import { renewSession, sessionExpiry, shouldRenewSession } from "./session-renewal";
 
 type Mode = "single" | "batch" | "inspect";
 
@@ -27,7 +28,6 @@ interface TopupIntent {
   nanoUri: string;
   wsUrl?: string;
   expiresAt: number;
-  issuedAt: number;
 }
 
 const SESSION_STORAGE_KEY = "nano_place_session_v1";
@@ -165,6 +165,7 @@ const sessionModal = getEl<HTMLDivElement>("session-modal");
 const sessionCloseBtn = getEl<HTMLButtonElement>("session-close-btn");
 const modalBalanceXno = getEl<HTMLDivElement>("modal-balance-xno");
 const modalBalancePx = getEl<HTMLDivElement>("modal-balance-px");
+const modalSessionExpiry = getEl<HTMLParagraphElement>("modal-session-expiry");
 const sessionClearBtn = getEl<HTMLButtonElement>("session-clear-btn");
 const customTopupForm = getEl<HTMLFormElement>("custom-topup-form");
 const customTopupInput = getEl<HTMLInputElement>("custom-topup-input");
@@ -268,12 +269,42 @@ function updateSessionUi(): void {
   if (sessionState) {
     modalBalanceXno.textContent = `${rawToXno(sessionState.balanceRaw)} XNO`;
     modalBalancePx.textContent = `${credits.toString()} pixels available`;
+    const expiry = sessionExpiry(sessionState.token);
+    modalSessionExpiry.hidden = expiry === null;
+    if (expiry !== null) {
+      const date = new Date(expiry * 1000).toLocaleString();
+      modalSessionExpiry.textContent =
+        expiry <= Date.now() / 1000
+          ? `Access to this balance expired on ${date}. Reopen this page to try to renew it.`
+          : `Use this balance, or visit this page in this browser, before ${date}. After that it may be lost.`;
+    }
     sessionClearBtn.hidden = false;
   } else {
     modalBalanceXno.textContent = "0.0000 XNO";
     modalBalancePx.textContent = "0 pixels available";
+    modalSessionExpiry.hidden = true;
     sessionClearBtn.hidden = true;
   }
+}
+
+function setSession(state: SessionState | null): void {
+  sessionState = state;
+  saveStoredSession(state);
+  updateSessionUi();
+}
+
+/** Swaps the session token for a fresh one. Deletes it only if the server rejects it for good. */
+async function renewStoredSession(): Promise<"renewed" | "rejected" | "unavailable"> {
+  if (!sessionState) return "rejected";
+  const sentToken = sessionState.token;
+  const result = await renewSession(sentToken, (input, init) => fetch(input, init));
+  if (!sessionState || sessionState.token !== sentToken) return "unavailable";
+  if (result.status === "renewed") {
+    setSession({ token: result.token, balanceRaw: result.balanceRaw });
+  } else if (result.status === "rejected") {
+    setSession(null);
+  }
+  return result.status;
 }
 
 function updateSelectionUi(): void {
@@ -560,6 +591,9 @@ async function submitPixels(pixels: PixelInput[]): Promise<boolean> {
   isPainting = true;
   singlePaintBtn.disabled = true;
   batchPaintBtn.disabled = true;
+
+  const expiry = sessionState ? sessionExpiry(sessionState.token) : null;
+  if (expiry !== null && expiry <= Date.now() / 1000) await renewStoredSession();
 
   const neededRaw = BigInt(pixels.length) * PIXEL_PRICE_RAW;
   const headers: Record<string, string> = { "Content-Type": "application/json" };
@@ -1082,12 +1116,16 @@ async function verifyTopupHash(hash: string): Promise<void> {
     }
     if (!res.ok || !data.token || !data.balanceRaw) {
       if (res.status === 401 && data.code === "INVALID_SESSION_TOKEN") {
-        sessionState = null;
-        saveStoredSession(null);
-        updateSessionUi();
-        stopTopupListeners();
-        topupError.textContent = "Your previous session expired and was cleared. Create a new top-up.";
-        terminalFailure = true;
+        const outcome = await renewStoredSession();
+        if (outcome === "renewed") {
+          topupError.textContent = "Your session was renewed. Verify the payment again.";
+        } else if (outcome === "unavailable") {
+          topupError.textContent = "Your session has expired and cannot be renewed right now. Try again later.";
+        } else {
+          stopTopupListeners();
+          topupError.textContent = "Your previous session expired and was cleared. Create a new top-up.";
+          terminalFailure = true;
+        }
       } else {
         topupError.textContent = data.error ?? `Top-up failed (HTTP ${res.status})`;
       }
@@ -1140,7 +1178,8 @@ async function checkTopupPaymentPoll(): Promise<void> {
   }
   try {
     const res = await fetch(
-      `/api/check-payment?amount=${encodeURIComponent(activeIntent.amountRaw)}&since=${encodeURIComponent(String(activeIntent.issuedAt))}`
+      "/api/check-payment",
+      { headers: { "X-Nano402-Challenge": activeIntent.intentToken } }
     );
     if (!res.ok) return;
     const data = (await res.json()) as { found?: boolean; hash?: string };
@@ -1197,10 +1236,13 @@ async function createTopupIntent(amountXno: string): Promise<void> {
     }
     if (!res.ok || !data.intentToken || !data.payTo || !data.amountRaw || !data.amountXno || !data.nanoUri) {
       if (res.status === 401 && data.code === "INVALID_SESSION_TOKEN") {
-        sessionState = null;
-        saveStoredSession(null);
-        updateSessionUi();
-        topupError.textContent = "Previous session expired and was cleared. Click Create Top-Up again.";
+        const outcome = await renewStoredSession();
+        topupError.textContent =
+          outcome === "renewed"
+            ? "Your session was renewed. Click Create Top-Up again."
+            : outcome === "unavailable"
+              ? "Your session has expired and cannot be renewed right now. Try again later, or clear it to start a new one."
+              : "Previous session expired and was cleared. Click Create Top-Up again.";
       } else {
         topupError.textContent = data.error ?? `Failed to create top-up (HTTP ${res.status})`;
       }
@@ -1215,7 +1257,6 @@ async function createTopupIntent(amountXno: string): Promise<void> {
       return;
     }
 
-    const issuedAt = Math.floor(Date.now() / 1000);
     activeIntent = {
       intentToken: data.intentToken,
       payTo: data.payTo,
@@ -1223,8 +1264,7 @@ async function createTopupIntent(amountXno: string): Promise<void> {
       amountXno: data.amountXno,
       nanoUri: data.nanoUri,
       wsUrl: data.wsUrl,
-      expiresAt: data.expiresAt ?? issuedAt + 300,
-      issuedAt,
+      expiresAt: data.expiresAt ?? Math.floor(Date.now() / 1000) + 300,
     };
 
     topupAmountDisplay.textContent = `Send EXACTLY ${activeIntent.amountXno} XNO`;
@@ -1455,9 +1495,10 @@ async function refreshSessionBalance(): Promise<void> {
     });
     if (!sessionState || sessionState.token !== sentToken) return;
     if (res.status === 401) {
-      sessionState = null;
-      saveStoredSession(null);
-      updateSessionUi();
+      const outcome = await renewStoredSession();
+      if (outcome !== "renewed") {
+        showToast("Your prepaid session has expired.", "err", 6000);
+      }
       return;
     }
     if (!res.ok) return;
@@ -1467,6 +1508,7 @@ async function refreshSessionBalance(): Promise<void> {
       sessionState = { token: sentToken, balanceRaw: data.balanceRaw };
       saveStoredSession(sessionState);
       updateSessionUi();
+      if (shouldRenewSession(sentToken, Date.now() / 1000)) await renewStoredSession();
     }
   } catch {
     // Ignore

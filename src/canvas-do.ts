@@ -25,8 +25,8 @@ interface DurableObjectStorageLike {
 
 interface DurableObjectStateLike {
   storage: DurableObjectStorageLike;
-  acceptWebSocket(ws: WebSocket): void;
-  getWebSockets(): WebSocket[];
+  acceptWebSocket(ws: WebSocket, tags?: string[]): void;
+  getWebSockets(tag?: string): WebSocket[];
 }
 
 interface PixelMetaRow {
@@ -34,6 +34,19 @@ interface PixelMetaRow {
   tx?: unknown;
   paid_via?: unknown;
   updated_at?: unknown;
+}
+
+/** One household or server per tag: IPv4 addresses, and IPv6 addresses by their /64 network. */
+export function clientTag(ip: string | null): string {
+  if (!ip) return "ip:unknown";
+  if (!ip.includes(":")) return `ip:${ip.slice(0, 64)}`;
+  const [head, tail] = ip.toLowerCase().split("::");
+  const groups = head ? head.split(":") : [];
+  if (tail !== undefined) {
+    const after = tail ? tail.split(":").length : 0;
+    while (groups.length + after < 8) groups.push("0");
+  }
+  return `ip:${groups.slice(0, 4).map((g) => g.replace(/^0+(?=.)/, "")).join(":")}`.slice(0, 64);
 }
 
 function toUint8Array(value: unknown): Uint8Array | null {
@@ -79,13 +92,21 @@ function blitChunk(buffer: Uint8Array, chunkId: number, chunkData: Uint8Array): 
 
 const MAX_PAINT_BODY_BYTES = 16_384;
 const MAX_WEBSOCKETS = 500;
+const MAX_WEBSOCKETS_PER_CLIENT = 10;
+/** The page pings every 30 s; browsers may slow that to once a minute in background tabs. */
+const WEBSOCKET_IDLE_MS = 180_000;
 const PING_THROTTLE_MS = 5_000;
-const MAX_IDEMPOTENCY_ROWS = 5_000;
+/** Must outlive any payment proof that can still resume a paint (see index.ts). */
+const PAINT_OP_TTL_SECONDS = 86_400;
+const PRUNE_INTERVAL_SECONDS = 600;
+/** Marks an operation key as refunded, so that a delayed paint can no longer use it. */
+const CANCELLED_PREFIX = "cancelled:";
 
 export class CanvasDO {
   private readonly ctx: DurableObjectStateLike;
   private pixels: Uint8Array | null = null;
   private totalPlaced = 0;
+  private lastPruneAt = 0;
   private readonly lastPingAt = new WeakMap<WebSocket, number>();
 
   constructor(ctx: DurableObjectState, _env: unknown) {
@@ -149,6 +170,44 @@ export class CanvasDO {
     }
   }
 
+  private hasOp(key: string): boolean {
+    return (
+      this.ctx.storage.sql
+        .exec("SELECT op_key FROM paint_ops WHERE op_key = ?", key)
+        .toArray().length > 0
+    );
+  }
+
+  /** Remembers activity in the socket's attachment, which survives hibernation. */
+  private markSeen(ws: WebSocket): void {
+    try {
+      ws.serializeAttachment({ seenAt: Date.now() });
+    } catch {
+      // Socket already closed.
+    }
+  }
+
+  /** True when another socket fits under `limit`; closes silent sockets to make room. */
+  private hasRoom(limit: number, tag?: string): boolean {
+    const sockets = this.ctx.getWebSockets(tag);
+    if (sockets.length < limit) return true;
+    const oldest = Date.now() - WEBSOCKET_IDLE_MS;
+    let open = 0;
+    for (const ws of sockets) {
+      const seenAt = (ws.deserializeAttachment() as { seenAt?: number } | null)?.seenAt ?? 0;
+      if (seenAt >= oldest) {
+        open++;
+        continue;
+      }
+      try {
+        ws.close(1001, "Idle");
+      } catch {
+        // Already closed.
+      }
+    }
+    return open < limit;
+  }
+
   private broadcast(payload: Record<string, unknown>): void {
     const serialized = JSON.stringify(payload);
     let sockets: WebSocket[] = [];
@@ -181,12 +240,15 @@ export class CanvasDO {
 
     if (request.method === "GET" && url.pathname === "/snapshot") {
       this.ensureLoaded();
+      // Every paint raises totalPlaced, so it identifies the canvas contents.
+      const etag = `W/"${this.totalPlaced}"`;
+      const headers = { "Cache-Control": "no-store", ETag: etag };
+      if (request.headers.get("If-None-Match") === etag) {
+        return new Response(null, { status: 304, headers });
+      }
       return new Response(new Uint8Array(this.pixels!), {
         status: 200,
-        headers: {
-          "Content-Type": "application/octet-stream",
-          "Cache-Control": "no-store",
-        },
+        headers: { ...headers, "Content-Type": "application/octet-stream" },
       });
     }
 
@@ -226,6 +288,32 @@ export class CanvasDO {
         tx: typeof meta?.tx === "string" ? meta.tx : null,
         paidVia: typeof meta?.paid_via === "string" ? meta.paid_via : null,
         updatedAt: typeof meta?.updated_at === "number" ? meta.updated_at : null,
+      });
+    }
+
+    if (request.method === "GET" && url.pathname === "/op") {
+      return this.jsonResponse({ painted: this.hasOp(url.searchParams.get("key") ?? "") });
+    }
+
+    // Decides an unclear paint before a refund: it either happened, or it never will.
+    if (request.method === "POST" && url.pathname === "/cancel") {
+      const key = url.searchParams.get("key") ?? "";
+      if (!key || key.length > 128) {
+        return this.jsonResponse({ error: "Invalid operation key" }, 400);
+      }
+      const painted = this.hasOp(key);
+      if (!painted) {
+        this.ctx.storage.sql.exec(
+          "INSERT OR REPLACE INTO paint_ops (op_key, created_at) VALUES (?, ?)",
+          CANCELLED_PREFIX + key,
+          Math.floor(Date.now() / 1000)
+        );
+      }
+      this.ensureLoaded();
+      return this.jsonResponse({
+        painted,
+        totalPlaced: this.totalPlaced,
+        online: this.getOnlineCount(),
       });
     }
 
@@ -294,10 +382,10 @@ export class CanvasDO {
 
       // Idempotency guard so retried /paint calls never double-count or double-broadcast.
       if (idempotencyKey) {
-        const existingOp = this.ctx.storage.sql
-          .exec("SELECT op_key FROM paint_ops WHERE op_key = ?", idempotencyKey)
-          .toArray();
-        if (existingOp.length > 0) {
+        if (this.hasOp(CANCELLED_PREFIX + idempotencyKey)) {
+          return this.jsonResponse({ error: "This paint was cancelled and refunded" }, 409);
+        }
+        if (this.hasOp(idempotencyKey)) {
           return this.jsonResponse({
             placed,
             totalPlaced: this.totalPlaced,
@@ -346,10 +434,14 @@ export class CanvasDO {
               idempotencyKey,
               updatedAt
             );
-            this.ctx.storage.sql.exec(
-              "DELETE FROM paint_ops WHERE rowid IN (SELECT rowid FROM paint_ops ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET ?)",
-              MAX_IDEMPOTENCY_ROWS
-            );
+            // Uses the created_at index, and only now and then, so a paint costs no table scan.
+            if (updatedAt - this.lastPruneAt >= PRUNE_INTERVAL_SECONDS) {
+              this.ctx.storage.sql.exec(
+                "DELETE FROM paint_ops WHERE created_at < ?",
+                updatedAt - PAINT_OP_TTL_SECONDS
+              );
+              this.lastPruneAt = updatedAt;
+            }
           }
 
           this.ctx.storage.sql.exec(
@@ -385,13 +477,18 @@ export class CanvasDO {
         return this.jsonResponse({ error: "Expected WebSocket upgrade" }, 426);
       }
 
-      if (this.getOnlineCount() >= MAX_WEBSOCKETS) {
+      const tag = clientTag(request.headers.get("CF-Connecting-IP"));
+      if (
+        !this.hasRoom(MAX_WEBSOCKETS_PER_CLIENT, tag) ||
+        !this.hasRoom(MAX_WEBSOCKETS)
+      ) {
         return this.jsonResponse({ error: "Too many concurrent connections" }, 429);
       }
 
       const pair = new WebSocketPair();
       const [client, server] = Object.values(pair);
-      this.ctx.acceptWebSocket(server);
+      this.ctx.acceptWebSocket(server, [tag]);
+      this.markSeen(server);
       this.ensureLoaded();
 
       try {
@@ -430,6 +527,7 @@ export class CanvasDO {
     const prev = this.lastPingAt.get(ws) ?? 0;
     if (now - prev < PING_THROTTLE_MS) return;
     this.lastPingAt.set(ws, now);
+    this.markSeen(ws);
     this.ensureLoaded();
     try {
       ws.send(
