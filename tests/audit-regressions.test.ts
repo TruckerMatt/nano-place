@@ -130,9 +130,19 @@ describe("P3: WebSocket limits", () => {
   it("caps sockets per client, so that one client cannot use them all", async () => {
     stubRuntime();
     const { canvas } = createCanvas();
-    for (let i = 0; i < 10; i++) expect(await connect(canvas, "2001:db8:1:2::1")).toBe(200);
+    // Several people can share one address, so this is more than one person needs.
+    for (let i = 0; i < 30; i++) expect(await connect(canvas, "2001:db8:1:2::1")).toBe(200);
     expect(await connect(canvas, "2001:db8:1:2:ffff::9")).toBe(429);
     expect(await connect(canvas, "2001:db8:1:3::1")).toBe(200);
+    expect(await connect(canvas, "198.51.100.7")).toBe(200);
+  });
+
+  it("caps sockets per IPv6 /48, which one customer can own", async () => {
+    stubRuntime();
+    const { canvas } = createCanvas();
+    for (let i = 0; i < 100; i++) expect(await connect(canvas, `2001:db8:1:${i.toString(16)}::1`)).toBe(200);
+    expect(await connect(canvas, "2001:db8:1:ffff::1")).toBe(429);
+    expect(await connect(canvas, "2001:db8:2::1")).toBe(200);
     expect(await connect(canvas, "198.51.100.7")).toBe(200);
   });
 

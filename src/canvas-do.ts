@@ -36,17 +36,21 @@ interface PixelMetaRow {
   updated_at?: unknown;
 }
 
-/** One household or server per tag: IPv4 addresses, and IPv6 addresses by their /64 network. */
-export function clientTag(ip: string | null): string {
-  if (!ip) return "ip:unknown";
-  if (!ip.includes(":")) return `ip:${ip.slice(0, 64)}`;
+/**
+ * The first tag stands for one household or server: an IPv4 address, or an IPv6 /64 network.
+ * IPv6 addresses get a second tag for their /48 network.
+ */
+export function clientTags(ip: string | null): string[] {
+  if (!ip) return ["ip:unknown"];
+  if (!ip.includes(":")) return [`ip:${ip.slice(0, 64)}`];
   const [head, tail] = ip.toLowerCase().split("::");
   const groups = head ? head.split(":") : [];
   if (tail !== undefined) {
     const after = tail ? tail.split(":").length : 0;
     while (groups.length + after < 8) groups.push("0");
   }
-  return `ip:${groups.slice(0, 4).map((g) => g.replace(/^0+(?=.)/, "")).join(":")}`.slice(0, 64);
+  const network = groups.slice(0, 4).map((g) => g.replace(/^0+(?=.)/, ""));
+  return [`ip:${network.join(":")}`, `site:${network.slice(0, 3).join(":")}`].map((t) => t.slice(0, 64));
 }
 
 function toUint8Array(value: unknown): Uint8Array | null {
@@ -92,7 +96,9 @@ function blitChunk(buffer: Uint8Array, chunkId: number, chunkData: Uint8Array): 
 
 const MAX_PAINT_BODY_BYTES = 16_384;
 const MAX_WEBSOCKETS = 500;
-const MAX_WEBSOCKETS_PER_CLIENT = 10;
+const MAX_WEBSOCKETS_PER_CLIENT = 30;
+/** One IPv6 customer can own a whole /48 network, which is 65,536 clients. */
+const MAX_WEBSOCKETS_PER_SITE = 100;
 /** The page pings every 30 s; browsers may slow that to once a minute in background tabs. */
 const WEBSOCKET_IDLE_MS = 180_000;
 const PING_THROTTLE_MS = 5_000;
@@ -477,9 +483,10 @@ export class CanvasDO {
         return this.jsonResponse({ error: "Expected WebSocket upgrade" }, 426);
       }
 
-      const tag = clientTag(request.headers.get("CF-Connecting-IP"));
+      const tags = clientTags(request.headers.get("CF-Connecting-IP"));
       if (
-        !this.hasRoom(MAX_WEBSOCKETS_PER_CLIENT, tag) ||
+        !this.hasRoom(MAX_WEBSOCKETS_PER_CLIENT, tags[0]) ||
+        (tags[1] !== undefined && !this.hasRoom(MAX_WEBSOCKETS_PER_SITE, tags[1])) ||
         !this.hasRoom(MAX_WEBSOCKETS)
       ) {
         return this.jsonResponse({ error: "Too many concurrent connections" }, 429);
@@ -487,7 +494,7 @@ export class CanvasDO {
 
       const pair = new WebSocketPair();
       const [client, server] = Object.values(pair);
-      this.ctx.acceptWebSocket(server, [tag]);
+      this.ctx.acceptWebSocket(server, tags);
       this.markSeen(server);
       this.ensureLoaded();
 
