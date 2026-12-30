@@ -11,7 +11,7 @@ A **1000 × 1000 (1,000,000-pixel)** feeless collaborative pixel canvas powered 
 - **Low-stakes micropayments (`0.0001 XNO` per pixel)** using Nano402 (`x402` v2):
   - **Single Pixel** mode (pay-per-pixel or instant prepaid click).
   - **Multi-Pixel Stamp / Batch Draft** (up to **25 pixels in 1 transaction**, deduplicated by coordinate keeping the last color).
-  - **Prepaid Paint Sessions** (`10 px · 0.001 XNO`, `50 px · 0.005 XNO`, `100 px · 0.01 XNO`, or custom) for **0ms-latency instant painting** with automatic refund if a canvas write fails. A session token is valid for 30 days and lives only in the browser. The page shows the expiry date and tries to renew the token halfway through; a token that expires, or is cleared, can lose the balance.
+  - **Prepaid Paint Sessions** (`10 px · 0.001 XNO`, `50 px · 0.005 XNO`, `100 px · 0.01 XNO`, or custom) for **0ms-latency instant painting** with automatic refund if a canvas write fails. A session token is valid for 30 days and lives only in the browser. The page shows the expiry date and renews the token halfway through; an expired token can still be renewed for 30 days. After that, or when the token is cleared, the balance is lost.
 - **All wallet options supported:**
   - `window.nano` 1-click browser extension ([WebNano](https://github.com/TruckerMatt/webnano))
   - [WebNano Web & Mobile PWA](https://webnano-wallet.betatestermatt.workers.dev) exact-raw popup
@@ -29,12 +29,24 @@ A **1000 × 1000 (1,000,000-pixel)** feeless collaborative pixel canvas powered 
   - Cloudflare **Hibernatable WebSockets** at `/api/ws` broadcast `{ type: "pixels", pixels, totalPlaced, online }` on every placement with a required same-origin `Origin` header, a 500-socket cap, 10 sockets per client address (per `/64` for IPv6), and 5s per-socket ping throttling. When a cap is reached, sockets silent for 3 minutes are closed. `Origin` stops other websites, not scripts, which can set any header; many addresses together can still fill the global cap.
   - `/api/canvas` sends an `ETag`, so an unchanged canvas is not copied or downloaded again.
 - **Payments (`Nano402Ledger` SQLite Durable Object):**
-  - Vendored standalone `src/nano402/` core (Blake2b state-block hashing, stateless HMAC `x402` v2 challenges, multi-RPC failover, replay protection, and prepaid session metering).
+  - Unmodified copy of the needed [Nano402](https://github.com/TruckerMatt/nano402) files in `src/nano402/` (Blake2b state-block hashing, stateless HMAC `x402` v2 challenges, multi-RPC failover, replay protection, and prepaid session metering).
   - `POST /api/pixels` validates request size (16 KB streaming UTF-8 cap), coordinates, palette bounds, and batch cap (`≤ 25`) **before** charging, and memoizes one `nano402` paywall per batch size so underpayment attacks (e.g., submitting a 1-pixel challenge for a 5-pixel batch) are rejected with `402`.
   - `GET /api/check-payment` returns a block hash only to the holder of the matching challenge or top-up intent token, sent in the `X-Nano402-Challenge` header.
-  - **Paid but not painted:** a direct payment whose paint failed can be sent again with the same proof for up to one hour after the challenge expired; it paints once. A failed prepaid paint is cancelled on the canvas and refunded. If the canvas cannot be reached even for that, the refund is made anyway, so in rare cases a pixel may be both painted and refunded.
+  - **Paid but not painted:** a direct payment whose paint failed can be sent again with the same proof for up to one hour after the invoice was issued; it paints once, because the canvas accepts each payment hash only once. A failed prepaid paint is cancelled on the canvas and refunded once. If the canvas cannot be reached even for that, the refund is made anyway, so in rare cases a pixel may be both painted and refunded. If the ledger does not confirm the refund, it is not repeated, so in rare cases it may be missing.
 - **Edge Security:**
   - Strict Content-Security-Policy in `src/web/_headers`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, zero `innerHTML` with dynamic data, fail-closed `postMessage` origin & source checks.
+
+## Payment Verification
+
+`NANO_RPC_URL` lists several nodes, and two of them must agree on a payment by default. Set `NANO_RPC_MIN_AGREEMENT` to change that; it cannot be higher than the number of nodes. If too few nodes answer, payments get `503` and can be sent again.
+
+## Updating Nano402
+
+`src/nano402/` must not be edited here. `npm run check:nano402` (also run in CI) compares it with the hashes in `src/nano402/manifest.json`. To update it from a local clone of nano402, use a committed version:
+
+```bash
+node scripts/nano402.mjs sync ../nano402 [commit]
+```
 
 ## Local Development
 
@@ -45,7 +57,7 @@ npm run build
 npm test
 ```
 
-To run locally with Wrangler, copy `.dev.vars.example` to `.dev.vars`, set a random `SESSION_SECRET`, and run:
+To run locally with Wrangler, copy `.dev.vars.example` to `.dev.vars`, set a random `SESSION_SECRET` (example values are refused), and run:
 
 ```bash
 npm run dev

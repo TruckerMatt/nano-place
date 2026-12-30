@@ -57,6 +57,7 @@ const TOPUP_REJECTED_HASH_CODES = new Set([
   "BLOCK_MISMATCH",
   "INSUFFICIENT_AMOUNT",
   "TIMESTAMP_INVALID",
+  "AMOUNT_UNVERIFIABLE",
 ]);
 
 function getEl<T extends HTMLElement>(id: string): T {
@@ -275,8 +276,8 @@ function updateSessionUi(): void {
       const date = new Date(expiry * 1000).toLocaleString();
       modalSessionExpiry.textContent =
         expiry <= Date.now() / 1000
-          ? `Access to this balance expired on ${date}. Reopen this page to try to renew it.`
-          : `Use this balance, or visit this page in this browser, before ${date}. After that it may be lost.`;
+          ? `Access to this balance expired on ${date}. Reopen this page within 30 days of that to renew it.`
+          : `Use this balance, or visit this page in this browser, before ${date}. After that it can be renewed for 30 more days, then it may be lost.`;
     }
     sessionClearBtn.hidden = false;
   } else {

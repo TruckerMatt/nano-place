@@ -8,8 +8,9 @@ import {
   type LedgerClient,
 } from "./nano402/ledger-do";
 import { verifyChallengeToken, type StatelessChallengePayload } from "./nano402/challenge";
-import { nano402, type Nano402PaymentContext } from "./nano402/middleware";
-import { getDefaultMockRpc, HttpNanoRpcClient, type NanoRpcClient } from "./nano402/rpc";
+import { createRpcClientFromEnv, nano402, type Nano402PaymentContext } from "./nano402/middleware";
+import type { NanoRpcClient } from "./nano402/rpc";
+import { isPlaceholderSecret, PLACEHOLDER_SECRET_ERROR } from "./nano402/session";
 import { createNano402SessionRoutes } from "./nano402/sessions-routes";
 import {
   decodePaymentSignature,
@@ -37,6 +38,8 @@ export { CanvasDO, Nano402Ledger };
 
 export type Bindings = {
   NANO_RPC_URL: string;
+  /** Nodes that must agree on a payment. Defaults to 2 when NANO_RPC_URL lists several. */
+  NANO_RPC_MIN_AGREEMENT?: string;
   NANO_RPC_MODE?: string;
   NANO_WS_URL?: string;
   NANO_NETWORK?: NanoNetwork;
@@ -78,10 +81,29 @@ const CHALLENGE_HEADER = "X-Nano402-Challenge";
 const PIXELS_RESOURCE = "POST /api/pixels";
 const TOPUP_RESOURCE = "POST session:topup";
 const CHECK_GRACE_SECONDS = 300;
-/** How long a buyer can use a payment again whose pixels were never painted. */
-const RESUME_GRACE_SECONDS = 3600;
+const INVOICE_SECONDS = 120;
+const TOPUP_INTENT_SECONDS = 300;
+/**
+ * A paid invoice can be handed in, or painted again if nothing was painted, for this long after
+ * it was issued. Not longer: redeemed blocks recorded by the first release are forgotten then.
+ */
+const PROOF_LIFETIME_SECONDS = 3600;
+const RESUME_GRACE_SECONDS = PROOF_LIFETIME_SECONDS - INVOICE_SECONDS;
+/** The example value that this repository used to ship; nano402 does not know it. */
+const OLD_EXAMPLE_SECRET_RE = /^replace-with/i;
 const SESSION_TTL_SECONDS = 30 * 86_400;
 const CHECK_CACHE_TTL_MS = 2_500;
+const ALREADY_PAINTED = {
+  error: "This payment has already been used to paint",
+  code: "BLOCK_REPLAY",
+};
+
+interface PaintResult {
+  placed: PixelInput[];
+  totalPlaced: number;
+  online: number;
+  deduplicated?: boolean;
+}
 
 async function postNanoRpc(
   fetchFn: typeof fetch,
@@ -151,8 +173,7 @@ export function createNanoPlaceApp(overrides: NanoPlaceAppOverrides = {}) {
 
   const getRpc = (env: Bindings): NanoRpcClient | null => {
     if (overrides.rpcClient) return overrides.rpcClient;
-    if (env.NANO_RPC_MODE === "mock") return getDefaultMockRpc();
-    return env.NANO_RPC_URL ? new HttpNanoRpcClient(env.NANO_RPC_URL) : null;
+    return createRpcClientFromEnv(env);
   };
 
   const getNowSeconds = (): number =>
@@ -208,6 +229,19 @@ export function createNanoPlaceApp(overrides: NanoPlaceAppOverrides = {}) {
       }
     });
   });
+
+  // Anyone could sign challenges and sessions with an example secret.
+  const refuseExampleSecrets: MiddlewareHandler<{ Bindings: Bindings }> = async (c, next) => {
+    for (const secret of [c.env.SESSION_SECRET, c.env.CHALLENGE_SECRET]) {
+      if (isPlaceholderSecret(secret) || OLD_EXAMPLE_SECRET_RE.test(secret ?? "")) {
+        return c.json({ error: PLACEHOLDER_SECRET_ERROR }, 500);
+      }
+    }
+    return next();
+  };
+  app.use("/api/pixels", refuseExampleSecrets);
+  app.use("/api/check-payment", refuseExampleSecrets);
+  app.use("/api/sessions/*", refuseExampleSecrets);
 
   const rpcPollCache = new Map<
     string,
@@ -576,6 +610,8 @@ export function createNanoPlaceApp(overrides: NanoPlaceAppOverrides = {}) {
     createNano402SessionRoutes({
       minTopupXno: MIN_TOPUP_XNO,
       sessionTtlSeconds: SESSION_TTL_SECONDS,
+      intentTtlSeconds: TOPUP_INTENT_SECONDS,
+      lateProofGraceSeconds: PROOF_LIFETIME_SECONDS - TOPUP_INTENT_SECONDS,
       rpcClient: overrides.rpcClient,
       ledger: overrides.ledger,
       nowSeconds: overrides.nowSeconds,
@@ -589,7 +625,8 @@ export function createNanoPlaceApp(overrides: NanoPlaceAppOverrides = {}) {
     if (existing) return existing;
     const mw = nano402({
       priceXno: priceXnoForPixelCount(count),
-      maxTimeoutSeconds: 120,
+      maxTimeoutSeconds: INVOICE_SECONDS,
+      lateProofGraceSeconds: RESUME_GRACE_SECONDS,
       description:
         count === 1
           ? "Paint 1 pixel on NanoPlace"
@@ -644,6 +681,9 @@ export function createNanoPlaceApp(overrides: NanoPlaceAppOverrides = {}) {
    * A payment is redeemed before its pixels are painted. If painting then failed, the same
    * proof may paint once more: the block is claimed, the canvas has no paint for it, and the
    * caller holds the signed challenge whose unique amount the block paid.
+   *
+   * nano402 resumes failed payments too, but only those it saw fail, not after a crash. When
+   * both would act, the canvas decides: it paints only once for each block hash.
    */
   const resumePaidPaintMiddleware: MiddlewareHandler<{
     Bindings: Bindings;
@@ -686,7 +726,7 @@ export function createNanoPlaceApp(overrides: NanoPlaceAppOverrides = {}) {
       const res = await stub.fetch(`https://canvas/op?key=${hash}`);
       if (!res.ok) return unavailable();
       if (((await res.json()) as { painted?: unknown }).painted !== false) {
-        return c.json({ error: "This payment has already been used to paint" }, 409);
+        return c.json(ALREADY_PAINTED, 409);
       }
     } catch {
       return unavailable();
@@ -767,8 +807,9 @@ export function createNanoPlaceApp(overrides: NanoPlaceAppOverrides = {}) {
         idempotencyKey,
       });
 
-      let paintRes: Response | null = null;
-      let nonRetriableStatus: number | null = null;
+      let painted: PaintResult | null = null;
+      let rejected = false;
+      let replyLost = false;
       const retryDelays = [0, 50, 150];
       for (const delay of retryDelays) {
         if (delay > 0) {
@@ -781,45 +822,56 @@ export function createNanoPlaceApp(overrides: NanoPlaceAppOverrides = {}) {
             body: paintBody,
           });
           if (res.ok) {
-            paintRes = res;
+            // Read it here: an error after a successful paint would make nano402 refund it.
+            painted = (await res.json()) as PaintResult;
             break;
           }
           if (res.status >= 400 && res.status < 500) {
-            nonRetriableStatus = res.status;
+            rejected = true;
             break;
           }
         } catch {
           // Retry transient DO failure with same idempotencyKey
         }
+        replyLost = true;
       }
 
-      if (!paintRes && payment?.method === "session" && idempotencyKey) {
+      if (painted?.deduplicated && !replyLost) {
+        // An earlier request with this payment painted other pixels, not these.
+        c.res.headers.delete("PAYMENT-RESPONSE");
+        return c.json(ALREADY_PAINTED, 409);
+      }
+
+      if (!painted && payment?.method === "session" && idempotencyKey) {
         // Unclear whether it was painted: let the canvas decide before giving money back.
-        try {
-          const res = await stub.fetch(
-            `https://canvas/cancel?key=${encodeURIComponent(idempotencyKey)}`,
-            { method: "POST" }
-          );
-          if (res.ok) {
+        for (const delay of retryDelays) {
+          if (delay > 0) await new Promise((r) => setTimeout(r, delay));
+          try {
+            const res = await stub.fetch(
+              `https://canvas/cancel?key=${encodeURIComponent(idempotencyKey)}`,
+              { method: "POST" }
+            );
+            if (!res.ok) continue;
             const outcome = (await res.json()) as {
-              painted?: boolean;
-              totalPlaced?: number;
-              online?: number;
+              painted: boolean;
+              totalPlaced: number;
+              online: number;
             };
-            if (outcome.painted === true) {
-              paintRes = Response.json({
+            if (outcome.painted) {
+              painted = {
                 placed: pixels,
                 totalPlaced: outcome.totalPlaced,
                 online: outcome.online,
-              });
+              };
             }
+            break;
+          } catch {
+            // Canvas unreachable: refund below if it stays so.
           }
-        } catch {
-          // Canvas unreachable: refund below.
         }
       }
 
-      if (!paintRes) {
+      if (!painted) {
         // Never emit a PAYMENT-RESPONSE success header on a failed paint response.
         c.res.headers.delete("PAYMENT-RESPONSE");
         let refunded = false;
@@ -832,33 +884,27 @@ export function createNanoPlaceApp(overrides: NanoPlaceAppOverrides = {}) {
             refunded = false;
           }
         }
-        if (!refunded) c.header("Retry-After", "5");
+        if (payment?.method !== "session") c.header("Retry-After", "5");
         return c.json(
           {
             error: refunded
               ? "Canvas temporarily unavailable; prepaid session refunded"
               : payment?.method === "session"
-                ? "Canvas temporarily unavailable"
+                ? "Canvas temporarily unavailable, and the refund could not be confirmed. Check your balance."
                 : "Your payment was received but not painted yet. Try again with the same payment within an hour.",
             refunded,
             transaction: payment?.transaction ?? null,
           },
-          // Not a 5xx once refunded: nano402 gives the money back itself on 5xx answers.
-          refunded ? 424 : nonRetriableStatus ? 400 : 503
+          // Never 5xx for sessions: nano402 would refund too, even if only our refund's reply was lost.
+          payment?.method === "session" ? 424 : rejected ? 400 : 503
         );
       }
 
-      const paintData = (await paintRes.json()) as {
-        placed: PixelInput[];
-        totalPlaced: number;
-        online: number;
-      };
-
       return c.json(
         {
-          placed: paintData.placed,
-          totalPlaced: paintData.totalPlaced,
-          online: paintData.online,
+          placed: painted.placed,
+          totalPlaced: painted.totalPlaced,
+          online: painted.online,
           payment: {
             method: payment?.method ?? "x402",
             transaction: payment?.transaction ?? null,
