@@ -277,10 +277,10 @@ body {
   image-rendering: pixelated;
 }
 
-/* Floating action bars */
+/* Floating action bars: just above the palette dock, whatever its height */
 .action-bar {
-  position: fixed;
-  bottom: 126px;
+  position: absolute;
+  bottom: calc(100% + 8px);
   left: 50%;
   transform: translateX(-50%);
   z-index: 28;
@@ -293,14 +293,16 @@ body {
   backdrop-filter: blur(12px);
   border: 1px solid rgba(56, 189, 248, 0.45);
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
-  max-width: calc(100vw - 24px);
+  width: max-content;
+  max-width: 100%;
 }
 
 /* Below the header: the palette would cover it on small screens. */
 .action-bar.paid-bar {
+  position: fixed;
   top: 108px;
   bottom: auto;
-  width: max-content;
+  max-width: calc(100vw - 24px);
   border-radius: 16px;
 }
 
@@ -724,15 +726,18 @@ body {
     display: none;
   }
 
+  /* Above the palette, which is about 50vw high here, and the two-row paint bar. */
   .zoom-controls {
-    bottom: 184px;
+    flex-direction: row;
+    bottom: calc(50vw + 175px);
   }
 
-  .action-bar {
-    bottom: 180px;
+  .dock .action-bar {
+    flex-wrap: wrap;
+    justify-content: center;
+    border-radius: 16px;
   }
   .action-bar.paid-bar {
     top: 140px;
-    bottom: auto;
   }
 }
