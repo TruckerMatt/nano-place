@@ -95,6 +95,7 @@ function makeEnv(rpcUrl = "https://mock-rpc.local"): Bindings {
     NANO_NETWORK: "nano:mainnet",
     MERCHANT_NANO_ADDRESS: MERCHANT,
     SESSION_SECRET: TEST_SECRET,
+    NANO402_AUDIENCE: "nano-place",
     NANO402_LEDGER: {} as DurableObjectNamespace,
     CANVAS_DO: {} as DurableObjectNamespace,
   };
@@ -127,6 +128,7 @@ async function challengeHeader(amountRaw: string, iat: number): Promise<Record<s
       iat,
       exp: iat + 120,
       ex: true,
+      aud: "nano-place",
     },
     TEST_SECRET
   );

@@ -102,8 +102,11 @@ const MAX_WEBSOCKETS_PER_SITE = 100;
 /** The page pings every 30 s; browsers may slow that to once a minute in background tabs. */
 const WEBSOCKET_IDLE_MS = 180_000;
 const PING_THROTTLE_MS = 5_000;
-/** Must outlive any payment proof that can still resume a paint (see index.ts). */
-const PAINT_OP_TTL_SECONDS = 86_400;
+/**
+ * Must outlive every payment that may still be used again, or it could paint twice: nano402
+ * resumes a payment up to 5 times, each up to 7 days after the last failure.
+ */
+const PAINT_OP_TTL_SECONDS = 45 * 86_400;
 const PRUNE_INTERVAL_SECONDS = 600;
 /** Marks an operation key as refunded, so that a delayed paint can no longer use it. */
 const CANCELLED_PREFIX = "cancelled:";

@@ -8,7 +8,12 @@ import {
   type LedgerClient,
 } from "./nano402/ledger-do";
 import { verifyChallengeToken, type StatelessChallengePayload } from "./nano402/challenge";
-import { createRpcClientFromEnv, nano402, type Nano402PaymentContext } from "./nano402/middleware";
+import {
+  createRpcClientFromEnv,
+  nano402,
+  resolveAudience,
+  type Nano402PaymentContext,
+} from "./nano402/middleware";
 import type { NanoRpcClient } from "./nano402/rpc";
 import { isPlaceholderSecret, PLACEHOLDER_SECRET_ERROR } from "./nano402/session";
 import { createNano402SessionRoutes } from "./nano402/sessions-routes";
@@ -26,9 +31,10 @@ import {
 import {
   CANVAS_HEIGHT,
   CANVAS_WIDTH,
+  LATE_PROOF_SECONDS,
   MAX_BATCH_PIXELS,
   PIXEL_PRICE_XNO,
-  PROOF_LIFETIME_SECONDS,
+  RESUME_SECONDS,
   isValidPixelCoordParam,
   priceXnoForPixelCount,
   validatePixelBatch,
@@ -47,6 +53,8 @@ export type Bindings = {
   MERCHANT_NANO_ADDRESS: string;
   SESSION_SECRET?: string;
   CHALLENGE_SECRET?: string;
+  /** Name of this site in payment challenges. Without it, the host name of each request. */
+  NANO402_AUDIENCE?: string;
   NANO402_LEDGER: DurableObjectNamespace;
   CANVAS_DO: DurableObjectNamespace;
   ASSETS?: { fetch(request: Request): Promise<Response> };
@@ -84,11 +92,8 @@ const TOPUP_RESOURCE = "POST session:topup";
 const CHECK_GRACE_SECONDS = 300;
 const INVOICE_SECONDS = 120;
 const TOPUP_INTENT_SECONDS = 300;
-const RESUME_GRACE_SECONDS = PROOF_LIFETIME_SECONDS - INVOICE_SECONDS;
 /** The first release's amounts were multiples of this, with only 99 different values each. */
 const GUESSABLE_AMOUNT_UNIT = 10n ** 24n;
-/** The example value that this repository used to ship; nano402 does not know it. */
-const OLD_EXAMPLE_SECRET_RE = /^replace-with/i;
 const SESSION_TTL_SECONDS = 30 * 86_400;
 const CHECK_CACHE_TTL_MS = 2_500;
 const ALREADY_PAINTED = {
@@ -180,6 +185,7 @@ export function createNanoPlaceApp(overrides: NanoPlaceAppOverrides = {}) {
   /** Returns the claims of a token that this server signed for one of `resources`. */
   async function readChallenge(
     env: Bindings,
+    requestUrl: string,
     token: string,
     resources: string[],
     graceSeconds: number
@@ -193,6 +199,7 @@ export function createNanoPlaceApp(overrides: NanoPlaceAppOverrides = {}) {
           network: env.NANO_NETWORK ?? "nano:mainnet",
           nowSeconds: getNowSeconds(),
           graceSeconds,
+          audience: resolveAudience(undefined, env, requestUrl),
         });
         if (result.valid) return result.payload;
       }
@@ -228,10 +235,10 @@ export function createNanoPlaceApp(overrides: NanoPlaceAppOverrides = {}) {
     });
   });
 
-  // Anyone could sign challenges and sessions with an example secret.
+  // Anyone could sign challenges and sessions with an example or short secret.
   const refuseExampleSecrets: MiddlewareHandler<{ Bindings: Bindings }> = async (c, next) => {
     for (const secret of [c.env.SESSION_SECRET, c.env.CHALLENGE_SECRET]) {
-      if (isPlaceholderSecret(secret) || OLD_EXAMPLE_SECRET_RE.test(secret ?? "")) {
+      if (isPlaceholderSecret(secret)) {
         return c.json({ error: PLACEHOLDER_SECRET_ERROR }, 500);
       }
     }
@@ -475,7 +482,13 @@ export function createNanoPlaceApp(overrides: NanoPlaceAppOverrides = {}) {
     // start time come from the challenge, so nobody can look for other people's payments.
     const token = c.req.header(CHALLENGE_HEADER)?.trim();
     const challenge = token
-      ? await readChallenge(c.env, token, [PIXELS_RESOURCE, TOPUP_RESOURCE], CHECK_GRACE_SECONDS)
+      ? await readChallenge(
+          c.env,
+          c.req.url,
+          token,
+          [PIXELS_RESOURCE, TOPUP_RESOURCE],
+          CHECK_GRACE_SECONDS
+        )
       : null;
     if (!challenge?.ex) {
       return c.json(
@@ -609,7 +622,7 @@ export function createNanoPlaceApp(overrides: NanoPlaceAppOverrides = {}) {
       minTopupXno: MIN_TOPUP_XNO,
       sessionTtlSeconds: SESSION_TTL_SECONDS,
       intentTtlSeconds: TOPUP_INTENT_SECONDS,
-      lateProofGraceSeconds: PROOF_LIFETIME_SECONDS - TOPUP_INTENT_SECONDS,
+      lateProofGraceSeconds: LATE_PROOF_SECONDS,
       rpcClient: overrides.rpcClient,
       ledger: overrides.ledger,
       nowSeconds: overrides.nowSeconds,
@@ -624,7 +637,7 @@ export function createNanoPlaceApp(overrides: NanoPlaceAppOverrides = {}) {
     const mw = nano402({
       priceXno: priceXnoForPixelCount(count),
       maxTimeoutSeconds: INVOICE_SECONDS,
-      lateProofGraceSeconds: RESUME_GRACE_SECONDS,
+      lateProofGraceSeconds: LATE_PROOF_SECONDS,
       description:
         count === 1
           ? "Paint 1 pixel on NanoPlace"
@@ -703,9 +716,10 @@ export function createNanoPlaceApp(overrides: NanoPlaceAppOverrides = {}) {
 
     const challenge = await readChallenge(
       c.env,
+      c.req.url,
       token.trim(),
       [PIXELS_RESOURCE],
-      RESUME_GRACE_SECONDS
+      RESUME_SECONDS - INVOICE_SECONDS
     );
     if (!challenge?.ex) return next();
     // Someone else's payment, even a top-up, can have the same guessable amount.
@@ -741,7 +755,7 @@ export function createNanoPlaceApp(overrides: NanoPlaceAppOverrides = {}) {
         expectedRawAmount: BigInt(challenge.a),
         exactAmount: true,
         minBlockTimestamp: challenge.iat,
-        maxBlockAgeSeconds: challenge.exp - challenge.iat + RESUME_GRACE_SECONDS + 120,
+        maxBlockAgeSeconds: RESUME_SECONDS + 120,
         strictTimestamp: true,
         nowSeconds: getNowSeconds,
       }
@@ -878,12 +892,21 @@ export function createNanoPlaceApp(overrides: NanoPlaceAppOverrides = {}) {
         c.res.headers.delete("PAYMENT-RESPONSE");
         let refunded = false;
         if (payment?.method === "session" && payment.sessionId && payment.amountRaw && ledger) {
-          try {
-            const refund = await ledger.credit(payment.sessionId, payment.amountRaw);
-            c.header("X-Nano402-Balance-Raw", refund.balanceRaw);
-            refunded = true;
-          } catch {
-            refunded = false;
+          for (const delay of retryDelays) {
+            if (delay > 0) await new Promise((r) => setTimeout(r, delay));
+            try {
+              // The operation id makes the ledger apply this refund once, however often it is sent.
+              const refund = await ledger.credit(
+                payment.sessionId,
+                payment.amountRaw,
+                `refund:${idempotencyKey}`
+              );
+              c.header("X-Nano402-Balance-Raw", refund.balanceRaw);
+              refunded = true;
+              break;
+            } catch {
+              // Its outcome is unknown: send the same refund again.
+            }
           }
         }
         if (payment?.method !== "session") c.header("Retry-After", "5");
@@ -893,11 +916,11 @@ export function createNanoPlaceApp(overrides: NanoPlaceAppOverrides = {}) {
               ? "Canvas temporarily unavailable; prepaid session refunded"
               : payment?.method === "session"
                 ? "Canvas temporarily unavailable, and the refund could not be confirmed. Check your balance."
-                : "Your payment was received but not painted yet. Try again with the same payment within an hour.",
+                : "Your payment was received but not painted yet. Try again with the same payment within 7 days.",
             refunded,
             transaction: payment?.transaction ?? null,
           },
-          // Never 5xx for sessions: nano402 would refund too, even if only our refund's reply was lost.
+          // Never 5xx for sessions: nano402 would refund too, under another operation id.
           payment?.method === "session" ? 424 : rejected ? 400 : 503
         );
       }

@@ -47,10 +47,19 @@ describe("paid proofs kept by the page", () => {
 
   it("offers a payment exactly as long as the server accepts it", async () => {
     const { h, open } = await paidWhileDown();
-    h.state.now = NOW + 3599;
+    // The server redeemed it but could not paint.
+    h.state.now = NOW + 7 * 86_400 - 1;
     expect(open().next()).not.toBeNull();
-    h.state.now = NOW + 3600;
+    h.state.now = NOW + 7 * 86_400;
     expect(open().next()).toBeNull();
+
+    // Unknown whether it arrived at all.
+    h.state.now = NOW;
+    const { proof } = await h.challenge();
+    const offline = open().track((async () => new Response("", { status: 502 })) as typeof fetch);
+    await offline("/api/pixels", { method: "POST", headers: proof("D".repeat(64)), body });
+    const unknown = open().next()!;
+    expect(unknown.expiresAt).toBe(NOW + 120 + 3600);
   });
 
   it("keeps a payment after a network error and drops only the proof that is refused", async () => {

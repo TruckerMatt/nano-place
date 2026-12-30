@@ -5,11 +5,13 @@ export const CHUNK_SIZE = 100;
 export const CHUNKS_PER_ROW = CANVAS_WIDTH / CHUNK_SIZE;
 export const CHUNK_BYTES = CHUNK_SIZE * CHUNK_SIZE;
 export const MAX_BATCH_PIXELS = 25;
+/** A payment made in time can be handed in for this long after its invoice expired. */
+export const LATE_PROOF_SECONDS = 3600;
 /**
- * A paid invoice can be handed in, or painted again if nothing was painted, for this long after
- * it was issued. Not longer: redeemed blocks recorded by the first release are forgotten then.
+ * A redeemed payment whose pixels were not painted can be used again for this long after its
+ * invoice was issued. The ledger remembers each redeemed block for at least as long.
  */
-export const PROOF_LIFETIME_SECONDS = 3600;
+export const RESUME_SECONDS = 7 * 86_400;
 export const PIXEL_PRICE_XNO = "0.0001";
 export const PIXEL_PRICE_UNITS = 1n; // 1 unit = 0.0001 XNO (10^26 raw)
 export const PIXEL_PRICE_RAW = 100_000_000_000_000_000_000_000_000n; // 0.0001 XNO

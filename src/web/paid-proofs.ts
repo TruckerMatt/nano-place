@@ -1,7 +1,7 @@
-// Remembers payments whose pixels are not painted yet. The server accepts the same proof for
-// an hour, much longer than the payment dialog stays open.
+// Remembers payments whose pixels are not painted yet. The server accepts the same proof much
+// longer than the payment dialog stays open.
 import { decodePaymentSignature } from "../nano402/x402";
-import { PROOF_LIFETIME_SECONDS } from "../palette";
+import { LATE_PROOF_SECONDS, RESUME_SECONDS } from "../palette";
 
 const STORAGE_KEY = "nano_place_paid_proofs_v1";
 const MAX_STORED = 5;
@@ -12,6 +12,7 @@ export interface PaidProof {
   challengeId: string;
   /** The request body it was sent with. */
   body: string;
+  issuedAt: number;
   /** Unix time from which the server refuses the proof. */
   expiresAt: number;
 }
@@ -22,18 +23,22 @@ function isPaidProof(value: unknown): value is PaidProof {
     typeof p === "object" &&
     p !== null &&
     [p.signature, p.challengeId, p.body].every((v) => typeof v === "string") &&
-    typeof p.expiresAt === "number"
+    [p.issuedAt, p.expiresAt].every((v) => typeof v === "number")
   );
 }
 
-/** True when the same proof may still succeed later. */
-async function mayStillSucceed(res: Response): Promise<boolean> {
-  if (res.status >= 500 || res.status === 429) return true;
+/** Whether the same proof may still succeed later, and whether the server redeemed it already. */
+async function readFailure(res: Response): Promise<{ retry: boolean; redeemed: boolean }> {
+  let body: { code?: unknown; transaction?: unknown } = {};
   try {
-    return ((await res.clone().json()) as { code?: unknown }).code === "NOT_CONFIRMED";
+    body = ((await res.clone().json()) ?? {}) as typeof body;
   } catch {
-    return false;
+    // Not from the paint route.
   }
+  return {
+    retry: res.status >= 500 || res.status === 429 || body.code === "NOT_CONFIRMED",
+    redeemed: res.status >= 500 && typeof body.transaction === "string",
+  };
 }
 
 export class PaidProofs {
@@ -53,13 +58,17 @@ export class PaidProofs {
       const proof = this.read(init);
       if (!proof) return fetchFn(input, init);
       // Saved before sending, so that closing the page meanwhile does not lose it.
-      this.save([proof, ...this.load().filter((p) => p.signature !== proof.signature)]);
+      const others = () => this.load().filter((p) => p.signature !== proof.signature);
+      const known = this.load().find((p) => p.signature === proof.signature);
+      this.save([known ?? proof, ...others()]);
       const res = await fetchFn(input, init);
       if (res.ok) {
         this.save(this.load().filter((p) => p.challengeId !== proof.challengeId));
-      } else if (!(await mayStillSucceed(res))) {
-        this.save(this.load().filter((p) => p.signature !== proof.signature));
+        return res;
       }
+      const { retry, redeemed } = await readFailure(res);
+      if (!retry) this.save(others());
+      else if (redeemed) this.save([{ ...proof, expiresAt: proof.issuedAt + RESUME_SECONDS }, ...others()]);
       return res;
     };
   }
@@ -73,8 +82,13 @@ export class PaidProofs {
     const challengeId = payload.challengeId ?? accepted.extra?.challengeId;
     const dialogEnd = accepted.extra?.expiresAt;
     if (typeof challengeId !== "string" || typeof dialogEnd !== "number") return null;
-    const expiresAt = dialogEnd - accepted.maxTimeoutSeconds + PROOF_LIFETIME_SECONDS;
-    return { signature, challengeId, body: init.body, expiresAt };
+    return {
+      signature,
+      challengeId,
+      body: init.body,
+      issuedAt: dialogEnd - accepted.maxTimeoutSeconds,
+      expiresAt: dialogEnd + LATE_PROOF_SECONDS,
+    };
   }
 
   private memory: PaidProof[] = [];

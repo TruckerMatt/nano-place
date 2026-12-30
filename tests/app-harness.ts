@@ -8,6 +8,19 @@ import { MERCHANT } from "./helpers";
 export const SECRET = "test-session-secret-0123456789abcdef";
 export const NOW = 1_750_000_000;
 
+/** Turns a challenge or top-up intent into one as the first release signed it. */
+export async function toFirstReleaseToken(token: string, changes: { a?: string } = {}): Promise<string> {
+  const toUrl = (s: string) => btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  const { v: _v, aud: _aud, ...old } = JSON.parse(atob(token.split(".")[0].replace(/-/g, "+").replace(/_/g, "/")));
+  const payload = toUrl(JSON.stringify({ ...old, ...changes }));
+  const encoder = new TextEncoder();
+  const algorithm = { name: "HMAC", hash: "SHA-256" };
+  const derived = await crypto.subtle.digest("SHA-256", encoder.encode(`nano402:challenge:v1:${SECRET}`));
+  const key = await crypto.subtle.importKey("raw", derived, algorithm, false, ["sign"]);
+  const signature = new Uint8Array(await crypto.subtle.sign("HMAC", key, encoder.encode(payload)));
+  return `${payload}.${toUrl(String.fromCharCode(...signature))}`;
+}
+
 /** Just enough of the canvas's SQL to run the real CanvasDO. */
 export function createCanvas(sockets: unknown[] = []) {
   const ops = new Map<string, number>();
@@ -97,6 +110,7 @@ export function createApp(options: { fetchImpl?: typeof fetch; secret?: string |
     NANO_RPC_URL: "https://mock-rpc.local",
     NANO_NETWORK: "nano:mainnet",
     MERCHANT_NANO_ADDRESS: MERCHANT,
+    NANO402_AUDIENCE: "nano-place",
     CANVAS_DO: { idFromName: () => "global", get: makeStub },
     SESSION_SECRET: options.secret === null ? undefined : options.secret ?? SECRET,
   } as unknown as Bindings;

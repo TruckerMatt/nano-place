@@ -1,12 +1,14 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { signChallengeToken, type StatelessChallengePayload } from "../src/nano402/challenge";
 import { createDurableObjectLedgerClient, Nano402Ledger, type LedgerClient } from "../src/nano402/ledger-do";
 import { signSessionToken } from "../src/nano402/session";
 import { xnoToRaw } from "../src/nano402/x402";
-import { createApp, NOW, SECRET } from "./app-harness";
+import { createApp, NOW, SECRET, toFirstReleaseToken } from "./app-harness";
 import { seedConfirmedBlock } from "./helpers";
 
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
 
 const PRICE = xnoToRaw("0.0001");
 const START = xnoToRaw("0.001");
@@ -40,6 +42,18 @@ describe("nano402's refunds and nano-place's refunds together", () => {
     const res = await h.paint(h.auth);
     expect(res.status).toBe(424);
     expect(await res.json()).toMatchObject({ refunded: false });
+    expect(await h.balance()).toBe(START);
+  });
+
+  it("repeat a refund whose first reply was lost, without paying twice", async () => {
+    const h = await sessionApp();
+    h.state.down = true;
+    h.credit.mockImplementationOnce(async (...args) => {
+      await h.realCredit(...args);
+      throw new Error("reply lost");
+    });
+    expect(await (await h.paint(h.auth)).json()).toMatchObject({ refunded: true });
+    expect(h.credit).toHaveBeenCalledTimes(2);
     expect(await h.balance()).toBe(START);
   });
 
@@ -123,13 +137,59 @@ describe("nano402's resume and nano-place's resume together", () => {
     expect((await h.paint(headers)).status).toBe(201);
   });
 
+  it("paint once for 7 days, also when nano402 did not see the failure", async () => {
+    for (const recorded of [true, false]) {
+      const h = createApp();
+      if (!recorded) {
+        vi.spyOn(h.ledger, "markRedemptionFailed").mockRejectedValue(new Error("stopped"));
+        vi.spyOn(console, "error").mockImplementation(() => {});
+      }
+      const { amount, proof } = await h.challenge();
+      const headers = proof(seedConfirmedBlock(h.rpc, amount, NOW));
+      h.state.down = true;
+      await h.paint(headers);
+      h.state.down = false;
+      h.state.now = NOW + 7 * 86_400 - 1;
+      expect((await h.paint(headers)).status).toBe(201);
+      expect((await h.paint(headers, 2)).status).toBe(409);
+      expect(await h.pixel(2)).toBe(0);
+    }
+  });
+
+  it("do not paint again weeks after a paint whose reply was lost", async () => {
+    vi.useFakeTimers({ now: NOW * 1000, toFake: ["Date"] });
+    const h = createApp();
+    const at = (seconds: number) => {
+      h.state.now = NOW + seconds;
+      vi.setSystemTime(h.state.now * 1000);
+    };
+    const { amount, proof } = await h.challenge();
+    const headers = proof(seedConfirmedBlock(h.rpc, amount, NOW));
+    h.state.loseReplies = true;
+    expect((await h.paint(headers)).status).toBe(503);
+    // nano402 allows 5 more tries, each up to 7 days after the last. All fail but the final one.
+    h.state.loseReplies = false;
+    h.state.down = true;
+    for (let i = 1; i <= 4; i++) {
+      at(i * 7 * 86_400 - 60);
+      expect((await h.paint(headers, 2)).status).toBe(503);
+    }
+    h.state.down = false;
+    at(35 * 86_400 - 120);
+    await h.ledger.credit("session-1", START.toString());
+    const token = await signSessionToken("session-1", SECRET, { ttlSeconds: 1000, nowSeconds: h.state.now });
+    // Any paint makes the canvas delete old operations.
+    expect((await h.paint({ Authorization: `Bearer ${token}` }, 3)).status).toBe(201);
+    expect((await h.paint(headers, 2)).status).toBe(409);
+    expect(await h.pixel(2)).toBe(0);
+  });
+
   it("do not paint with someone else's top-up and a guessable amount from the first release", async () => {
     const h = createApp();
     const { token, proof } = await h.challenge();
-    const payload = JSON.parse(atob(token.split(".")[0].replace(/-/g, "+").replace(/_/g, "/")));
     // The first release added 1 to 99 times 10^24 raw to the price.
     const amount = (PRICE + 42n * 10n ** 24n).toString();
-    const oldToken = await signChallengeToken({ ...(payload as StatelessChallengePayload), a: amount }, SECRET);
+    const oldToken = await toFirstReleaseToken(token, { a: amount });
     const hash = seedConfirmedBlock(h.rpc, amount, NOW);
     await h.ledger.creditFromBlock({ hash, sessionId: "someone-else", amountRaw: amount });
     const res = await h.paint(proof(hash, { token: oldToken, amount }));
@@ -162,8 +222,23 @@ describe("nano402's resume and nano-place's resume together", () => {
 });
 
 describe("configuration", () => {
+  it("keeps open invoices valid under another host name, but not for another site", async () => {
+    const h = createApp({ fetchImpl: (async () => Response.json({ blocks: {}, history: [] })) as typeof fetch });
+    const { amount, proof, token } = await h.challenge();
+    const headers = { "Content-Type": "application/json", ...proof(seedConfirmedBlock(h.rpc, amount, NOW)) };
+    const init = { method: "POST", headers, body: JSON.stringify({ x: 1, y: 1, c: 20 }) };
+    const url = "https://place.example";
+    const other = { ...h.env, NANO402_AUDIENCE: "other-place" };
+    const check = async (env: typeof h.env) =>
+      (await h.app.request(`${url}/api/check-payment`, { headers: { "X-Nano402-Challenge": token } }, env)).status;
+    expect((await h.app.request(`${url}/api/pixels`, init, other)).status).toBe(402);
+    expect(await check(other)).toBe(401);
+    expect(await check(h.env)).toBe(200);
+    expect((await h.app.request(`${url}/api/pixels`, init, h.env)).status).toBe(201);
+  });
+
   it("refuses example secrets on every route that trusts them", async () => {
-    for (const secret of ["replace-with-32-byte-random-hex", "change-me"]) {
+    for (const secret of ["replace-with-32-byte-random-hex", "change-me", "k3J9x-short"]) {
       const h = createApp({ secret });
       expect((await h.paint()).status).toBe(500);
       for (const path of ["/api/check-payment", "/api/sessions/topup", "/api/sessions/balance"]) {
@@ -236,24 +311,43 @@ describe("ledger data written by the first release", () => {
     }
   });
 
-  it("refuses proofs older than an hour, because old records are forgotten then", async () => {
+  const invoices = async () => {
     const h = createApp();
     const res = await h.app.request("/api/sessions/topup/intent", { method: "POST" }, h.env);
     const intent = (await res.json()) as { intentToken: string; amountRaw: string };
-    const topup = async (hash: string) =>
+    const paidTopup = seedConfirmedBlock(h.rpc, intent.amountRaw, NOW);
+    const topup = async (intentToken: string) =>
       (await h.app.request(
         "/api/sessions/topup",
-        { method: "POST", body: JSON.stringify({ hash, intentToken: intent.intentToken }) },
+        { method: "POST", body: JSON.stringify({ hash: paidTopup, intentToken }) },
         h.env
       )).status;
     const pixel = await h.challenge();
-    const paidPixel = pixel.proof(seedConfirmedBlock(h.rpc, pixel.amount, NOW));
-    const paidTopup = seedConfirmedBlock(h.rpc, intent.amountRaw, NOW);
-    h.state.now = NOW + 3600;
-    expect(await topup(paidTopup)).toBe(402);
-    expect((await h.paint(paidPixel)).status).toBe(402);
-    h.state.now = NOW + 3599;
-    expect(await topup(paidTopup)).toBe(200);
-    expect((await h.paint(paidPixel)).status).toBe(201);
+    const paidPixel = seedConfirmedBlock(h.rpc, pixel.amount, NOW);
+    return { h, intent, topup, pixel, paidPixel };
+  };
+
+  it("accepts invoices of the first release only until they expire, when it forgot what it used", async () => {
+    const { h, intent, topup, pixel, paidPixel } = await invoices();
+    const headers = pixel.proof(paidPixel, { token: await toFirstReleaseToken(pixel.token) });
+    const oldIntent = await toFirstReleaseToken(intent.intentToken);
+    h.state.now = NOW + 300;
+    expect(await topup(oldIntent)).toBe(402);
+    h.state.now = NOW + 120;
+    expect((await h.paint(headers)).status).toBe(402);
+    h.state.now = NOW + 119;
+    expect((await h.paint(headers)).status).toBe(201);
+    expect(await topup(oldIntent)).toBe(200);
+  });
+
+  it("accepts new invoices for an hour after they expire", async () => {
+    const { h, intent, topup, pixel, paidPixel } = await invoices();
+    h.state.now = NOW + 300 + 3600;
+    expect(await topup(intent.intentToken)).toBe(402);
+    h.state.now = NOW + 120 + 3600;
+    expect((await h.paint(pixel.proof(paidPixel))).status).toBe(402);
+    h.state.now--;
+    expect((await h.paint(pixel.proof(paidPixel))).status).toBe(201);
+    expect(await topup(intent.intentToken)).toBe(200);
   });
 });

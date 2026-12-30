@@ -620,7 +620,10 @@ function updatePaidUi(): void {
   paidBar.hidden = proof === null || isPainting;
   paidRetryBtn.disabled = isPainting;
   if (proof) {
-    const until = new Date(proof.expiresAt * 1000).toLocaleTimeString();
+    const until = new Date(proof.expiresAt * 1000).toLocaleString([], {
+      dateStyle: "medium",
+      timeStyle: "short",
+    });
     paidLabel.textContent = `Your last payment is not painted yet. Try again until ${until}.`;
   }
 }

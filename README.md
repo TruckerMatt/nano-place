@@ -32,13 +32,19 @@ A **1000 × 1000 (1,000,000-pixel)** feeless collaborative pixel canvas powered 
   - Unmodified copy of the needed [Nano402](https://github.com/TruckerMatt/nano402) files in `src/nano402/` (Blake2b state-block hashing, stateless HMAC `x402` v2 challenges, multi-RPC failover, replay protection, and prepaid session metering).
   - `POST /api/pixels` validates request size (16 KB streaming UTF-8 cap), coordinates, palette bounds, and batch cap (`≤ 25`) **before** charging, and memoizes one `nano402` paywall per batch size so underpayment attacks (e.g., submitting a 1-pixel challenge for a 5-pixel batch) are rejected with `402`.
   - `GET /api/check-payment` returns a block hash only to the holder of the matching challenge or top-up intent token, sent in the `X-Nano402-Challenge` header.
-  - **Paid but not painted:** a direct payment whose paint failed can be sent again with the same proof for up to one hour after the invoice was issued; it paints once, because the canvas accepts each payment hash only once. The page keeps such a payment in the browser and offers to paint it again. A failed prepaid paint is cancelled on the canvas and refunded once. If the canvas cannot be reached even for that, the refund is made anyway, so in rare cases a pixel may be both painted and refunded. If the ledger does not confirm the refund, it is not repeated, so in rare cases it may be missing.
+  - **Paid but not painted:** a direct payment whose paint failed can be sent again with the same proof for 7 days after the invoice was issued; it paints once, because the canvas accepts each payment hash only once. The page keeps such a payment in the browser and offers to paint it again. A failed prepaid paint is cancelled on the canvas and refunded once. If the canvas cannot be reached even for that, the refund is made anyway, so in rare cases a pixel may be both painted and refunded. The refund carries an operation id, so it can be repeated without paying twice; only if the ledger does not confirm any of three attempts may it be missing.
 - **Edge Security:**
   - Strict Content-Security-Policy in `src/web/_headers`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, zero `innerHTML` with dynamic data, fail-closed `postMessage` origin & source checks.
 
 ## Payment Verification
 
 `NANO_RPC_URL` lists several nodes, and two of them must agree on a payment by default. Set `NANO_RPC_MIN_AGREEMENT` to change that; it cannot be higher than the number of nodes. If too few nodes answer, payments get `503` and can be sent again.
+
+## Updating a Deployment
+
+- `SESSION_SECRET` and `CHALLENGE_SECRET` must have at least 16 characters and not be an example value. Otherwise payments and sessions answer with `500`. Check this before you deploy: replacing the secret ends all prepaid sessions (see nano402's README).
+- `NANO402_AUDIENCE` in `wrangler.toml` names this site in payment challenges. Give each site its own name and keep it: changing it invalidates open invoices.
+- Invoices issued by the first release are accepted until they expire, but not later. Prepaid sessions keep working.
 
 ## Updating Nano402
 
@@ -57,7 +63,7 @@ npm run build
 npm test
 ```
 
-To run locally with Wrangler, copy `.dev.vars.example` to `.dev.vars`, set a random `SESSION_SECRET` (example values are refused), and run:
+To run locally with Wrangler, copy `.dev.vars.example` to `.dev.vars`, set a random `SESSION_SECRET` (example values and fewer than 16 characters are refused), and run:
 
 ```bash
 npm run dev
