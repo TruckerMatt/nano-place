@@ -11,6 +11,9 @@ import {
   priceXnoForPixelCount,
   type PixelInput,
 } from "../palette";
+import { openLiveSocket } from "./live-socket";
+import { PaidProofs } from "./paid-proofs";
+import { renewSession, sessionExpiry, shouldRenewSession } from "./session-renewal";
 
 type Mode = "single" | "batch" | "inspect";
 
@@ -27,7 +30,6 @@ interface TopupIntent {
   nanoUri: string;
   wsUrl?: string;
   expiresAt: number;
-  issuedAt: number;
 }
 
 const SESSION_STORAGE_KEY = "nano_place_session_v1";
@@ -57,6 +59,7 @@ const TOPUP_REJECTED_HASH_CODES = new Set([
   "BLOCK_MISMATCH",
   "INSUFFICIENT_AMOUNT",
   "TIMESTAMP_INVALID",
+  "AMOUNT_UNVERIFIABLE",
 ]);
 
 function getEl<T extends HTMLElement>(id: string): T {
@@ -145,6 +148,10 @@ const batchUndoBtn = getEl<HTMLButtonElement>("batch-undo-btn");
 const batchClearBtn = getEl<HTMLButtonElement>("batch-clear-btn");
 const batchPaintBtn = getEl<HTMLButtonElement>("batch-paint-btn");
 
+const paidBar = getEl<HTMLDivElement>("paid-bar");
+const paidLabel = getEl<HTMLSpanElement>("paid-label");
+const paidRetryBtn = getEl<HTMLButtonElement>("paid-retry-btn");
+
 const inspectorCard = getEl<HTMLElement>("inspector-card");
 const inspSwatch = getEl<HTMLSpanElement>("insp-swatch");
 const inspCoords = getEl<HTMLElement>("insp-coords");
@@ -165,6 +172,7 @@ const sessionModal = getEl<HTMLDivElement>("session-modal");
 const sessionCloseBtn = getEl<HTMLButtonElement>("session-close-btn");
 const modalBalanceXno = getEl<HTMLDivElement>("modal-balance-xno");
 const modalBalancePx = getEl<HTMLDivElement>("modal-balance-px");
+const modalSessionExpiry = getEl<HTMLParagraphElement>("modal-session-expiry");
 const sessionClearBtn = getEl<HTMLButtonElement>("session-clear-btn");
 const customTopupForm = getEl<HTMLFormElement>("custom-topup-form");
 const customTopupInput = getEl<HTMLInputElement>("custom-topup-input");
@@ -222,7 +230,18 @@ let dpr = Math.min(window.devicePixelRatio || 1, 2);
   if (Number.isFinite(pz) && pz >= MIN_ZOOM && pz <= MAX_ZOOM) zoom = pz;
 }
 
+function openPaidProofs(): PaidProofs {
+  try {
+    return new PaidProofs(window.localStorage);
+  } catch {
+    return new PaidProofs(null);
+  }
+}
+const paidProofs = openPaidProofs();
+const paintFetch = paidProofs.track((input, init) => fetch(input, init));
+
 const nano402Fetch = createNano402BrowserFetch({
+  fetchImpl: paintFetch,
   pollUrl: "/api/check-payment",
   webWalletUrl: WEB_WALLET_URL,
   title: "Pay for Pixels (Nano)",
@@ -268,12 +287,42 @@ function updateSessionUi(): void {
   if (sessionState) {
     modalBalanceXno.textContent = `${rawToXno(sessionState.balanceRaw)} XNO`;
     modalBalancePx.textContent = `${credits.toString()} pixels available`;
+    const expiry = sessionExpiry(sessionState.token);
+    modalSessionExpiry.hidden = expiry === null;
+    if (expiry !== null) {
+      const date = new Date(expiry * 1000).toLocaleString();
+      modalSessionExpiry.textContent =
+        expiry <= Date.now() / 1000
+          ? `Access to this balance expired on ${date}. Reopen this page within 30 days of that to renew it.`
+          : `Use this balance, or visit this page in this browser, before ${date}. After that it can be renewed for 30 more days, then it may be lost.`;
+    }
     sessionClearBtn.hidden = false;
   } else {
     modalBalanceXno.textContent = "0.0000 XNO";
     modalBalancePx.textContent = "0 pixels available";
+    modalSessionExpiry.hidden = true;
     sessionClearBtn.hidden = true;
   }
+}
+
+function setSession(state: SessionState | null): void {
+  sessionState = state;
+  saveStoredSession(state);
+  updateSessionUi();
+}
+
+/** Swaps the session token for a fresh one. Deletes it only if the server rejects it for good. */
+async function renewStoredSession(): Promise<"renewed" | "rejected" | "unavailable"> {
+  if (!sessionState) return "rejected";
+  const sentToken = sessionState.token;
+  const result = await renewSession(sentToken, (input, init) => fetch(input, init));
+  if (!sessionState || sessionState.token !== sentToken) return "unavailable";
+  if (result.status === "renewed") {
+    setSession({ token: result.token, balanceRaw: result.balanceRaw });
+  } else if (result.status === "rejected") {
+    setSession(null);
+  }
+  return result.status;
 }
 
 function updateSelectionUi(): void {
@@ -555,11 +604,87 @@ function resizeCanvas(): void {
 }
 
 // Painting & Inspection
+async function readError(res: Response): Promise<string> {
+  try {
+    const err = (await res.json()) as { error?: string };
+    if (err.error) return err.error;
+  } catch {
+    // Fallback message
+  }
+  return `Paint failed (HTTP ${res.status})`;
+}
+
+/** Offers a payment that the server accepted but could not paint yet. */
+function updatePaidUi(): void {
+  const proof = paidProofs.next();
+  paidBar.hidden = proof === null || isPainting;
+  paidRetryBtn.disabled = isPainting;
+  if (proof) {
+    const until = new Date(proof.expiresAt * 1000).toLocaleString([], {
+      dateStyle: "medium",
+      timeStyle: "short",
+    });
+    paidLabel.textContent = `Your last payment is not painted yet. Try again until ${until}.`;
+  }
+}
+
+/** Sends the stored proof again. Never asks for another payment. */
+async function retryPaidPaint(): Promise<void> {
+  const proof = paidProofs.next();
+  if (!proof || isPainting) {
+    updatePaidUi();
+    return;
+  }
+  isPainting = true;
+  updatePaidUi();
+  try {
+    const res = await paintFetch("/api/pixels", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "PAYMENT-SIGNATURE": proof.signature },
+      body: proof.body,
+    });
+    if (res.ok) {
+      await showPainted(res, (JSON.parse(proof.body) as { pixels: PixelInput[] }).pixels);
+    } else {
+      showToast(await readError(res), "err", 5000);
+    }
+  } catch {
+    showToast("Network error. Your payment is kept, try again.", "err", 5000);
+  } finally {
+    isPainting = false;
+    updatePaidUi();
+  }
+}
+
+async function showPainted(res: Response, pixels: PixelInput[]): Promise<void> {
+  const data = (await res.json()) as {
+    placed?: PixelInput[];
+    totalPlaced?: number;
+    online?: number;
+  };
+  if (Array.isArray(data.placed)) {
+    applyPixelUpdates(data.placed);
+  }
+  if (typeof data.totalPlaced === "number") totalPlaced = data.totalPlaced;
+  if (typeof data.online === "number") onlineCount = data.online;
+  updateStatsUi();
+  showToast(
+    pixels.length === 1
+      ? `Painted (${pixels[0].x}, ${pixels[0].y})!`
+      : `Painted ${pixels.length} pixels!`,
+    "ok"
+  );
+}
+
 async function submitPixels(pixels: PixelInput[]): Promise<boolean> {
   if (isPainting || pixels.length === 0) return false;
   isPainting = true;
+  updatePaidUi();
   singlePaintBtn.disabled = true;
   batchPaintBtn.disabled = true;
+
+  const expiry = sessionState ? sessionExpiry(sessionState.token) : null;
+  if (expiry !== null && expiry <= Date.now() / 1000) await renewStoredSession();
 
   const neededRaw = BigInt(pixels.length) * PIXEL_PRICE_RAW;
   const headers: Record<string, string> = { "Content-Type": "application/json" };
@@ -590,34 +715,11 @@ async function submitPixels(pixels: PixelInput[]): Promise<boolean> {
     }
 
     if (!res.ok) {
-      let msg = `Paint failed (HTTP ${res.status})`;
-      try {
-        const err = (await res.json()) as { error?: string };
-        if (err.error) msg = err.error;
-      } catch {
-        // Fallback message
-      }
-      showToast(msg, "err", 3500);
+      showToast(await readError(res), "err", 3500);
       return false;
     }
 
-    const data = (await res.json()) as {
-      placed?: PixelInput[];
-      totalPlaced?: number;
-      online?: number;
-    };
-    if (Array.isArray(data.placed)) {
-      applyPixelUpdates(data.placed);
-    }
-    if (typeof data.totalPlaced === "number") totalPlaced = data.totalPlaced;
-    if (typeof data.online === "number") onlineCount = data.online;
-    updateStatsUi();
-    showToast(
-      pixels.length === 1
-        ? `Painted (${pixels[0].x}, ${pixels[0].y})!`
-        : `Painted ${pixels.length} pixels!`,
-      "ok"
-    );
+    await showPainted(res, pixels);
     return true;
   } catch (err) {
     const msg = err instanceof Error ? err.message : "Payment cancelled";
@@ -629,6 +731,7 @@ async function submitPixels(pixels: PixelInput[]): Promise<boolean> {
     isPainting = false;
     singlePaintBtn.disabled = false;
     batchPaintBtn.disabled = false;
+    updatePaidUi();
     updateSelectionUi();
   }
 }
@@ -921,6 +1024,8 @@ singleCancelBtn.addEventListener("click", () => {
   scheduleRender();
 });
 
+paidRetryBtn.addEventListener("click", () => void retryPaidPaint());
+
 batchUndoBtn.addEventListener("click", () => {
   const keys = Array.from(draftMap.keys());
   if (keys.length === 0) return;
@@ -1082,12 +1187,16 @@ async function verifyTopupHash(hash: string): Promise<void> {
     }
     if (!res.ok || !data.token || !data.balanceRaw) {
       if (res.status === 401 && data.code === "INVALID_SESSION_TOKEN") {
-        sessionState = null;
-        saveStoredSession(null);
-        updateSessionUi();
-        stopTopupListeners();
-        topupError.textContent = "Your previous session expired and was cleared. Create a new top-up.";
-        terminalFailure = true;
+        const outcome = await renewStoredSession();
+        if (outcome === "renewed") {
+          topupError.textContent = "Your session was renewed. Verify the payment again.";
+        } else if (outcome === "unavailable") {
+          topupError.textContent = "Your session has expired and cannot be renewed right now. Try again later.";
+        } else {
+          stopTopupListeners();
+          topupError.textContent = "Your previous session expired and was cleared. Create a new top-up.";
+          terminalFailure = true;
+        }
       } else {
         topupError.textContent = data.error ?? `Top-up failed (HTTP ${res.status})`;
       }
@@ -1140,7 +1249,8 @@ async function checkTopupPaymentPoll(): Promise<void> {
   }
   try {
     const res = await fetch(
-      `/api/check-payment?amount=${encodeURIComponent(activeIntent.amountRaw)}&since=${encodeURIComponent(String(activeIntent.issuedAt))}`
+      "/api/check-payment",
+      { headers: { "X-Nano402-Challenge": activeIntent.intentToken } }
     );
     if (!res.ok) return;
     const data = (await res.json()) as { found?: boolean; hash?: string };
@@ -1197,10 +1307,13 @@ async function createTopupIntent(amountXno: string): Promise<void> {
     }
     if (!res.ok || !data.intentToken || !data.payTo || !data.amountRaw || !data.amountXno || !data.nanoUri) {
       if (res.status === 401 && data.code === "INVALID_SESSION_TOKEN") {
-        sessionState = null;
-        saveStoredSession(null);
-        updateSessionUi();
-        topupError.textContent = "Previous session expired and was cleared. Click Create Top-Up again.";
+        const outcome = await renewStoredSession();
+        topupError.textContent =
+          outcome === "renewed"
+            ? "Your session was renewed. Click Create Top-Up again."
+            : outcome === "unavailable"
+              ? "Your session has expired and cannot be renewed right now. Try again later, or clear it to start a new one."
+              : "Previous session expired and was cleared. Click Create Top-Up again.";
       } else {
         topupError.textContent = data.error ?? `Failed to create top-up (HTTP ${res.status})`;
       }
@@ -1215,7 +1328,6 @@ async function createTopupIntent(amountXno: string): Promise<void> {
       return;
     }
 
-    const issuedAt = Math.floor(Date.now() / 1000);
     activeIntent = {
       intentToken: data.intentToken,
       payTo: data.payTo,
@@ -1223,8 +1335,7 @@ async function createTopupIntent(amountXno: string): Promise<void> {
       amountXno: data.amountXno,
       nanoUri: data.nanoUri,
       wsUrl: data.wsUrl,
-      expiresAt: data.expiresAt ?? issuedAt + 300,
-      issuedAt,
+      expiresAt: data.expiresAt ?? Math.floor(Date.now() / 1000) + 300,
     };
 
     topupAmountDisplay.textContent = `Send EXACTLY ${activeIntent.amountXno} XNO`;
@@ -1421,11 +1532,6 @@ topupHashForm.addEventListener("submit", (evt) => {
 });
 
 // Live WebSocket sync
-let ws: WebSocket | null = null;
-let wsReconnectDelay = 1000;
-let wsEverConnected = false;
-let wsPingTimer: number | null = null;
-
 async function refreshSnapshot(): Promise<void> {
   const res = await fetch("/api/canvas");
   if (!res.ok) throw new Error(`Canvas fetch failed (${res.status})`);
@@ -1455,9 +1561,10 @@ async function refreshSessionBalance(): Promise<void> {
     });
     if (!sessionState || sessionState.token !== sentToken) return;
     if (res.status === 401) {
-      sessionState = null;
-      saveStoredSession(null);
-      updateSessionUi();
+      const outcome = await renewStoredSession();
+      if (outcome !== "renewed") {
+        showToast("Your prepaid session has expired.", "err", 6000);
+      }
       return;
     }
     if (!res.ok) return;
@@ -1467,6 +1574,7 @@ async function refreshSessionBalance(): Promise<void> {
       sessionState = { token: sentToken, balanceRaw: data.balanceRaw };
       saveStoredSession(sessionState);
       updateSessionUi();
+      if (shouldRenewSession(sentToken, Date.now() / 1000)) await renewStoredSession();
     }
   } catch {
     // Ignore
@@ -1475,60 +1583,32 @@ async function refreshSessionBalance(): Promise<void> {
 
 function connectWebSocket(): void {
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-  const url = `${proto}//${window.location.host}/api/ws`;
-  try {
-    ws = new WebSocket(url);
-  } catch {
-    window.setTimeout(connectWebSocket, wsReconnectDelay);
-    wsReconnectDelay = Math.min(15_000, wsReconnectDelay * 2);
-    return;
-  }
-
-  ws.addEventListener("open", () => {
-    liveDot.classList.add("connected");
-    const wasReconnect = wsEverConnected;
-    wsEverConnected = true;
-    wsReconnectDelay = 1000;
-    if (wasReconnect) {
-      void refreshSnapshot();
-    }
-    if (wsPingTimer !== null) window.clearInterval(wsPingTimer);
-    wsPingTimer = window.setInterval(() => {
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send("ping");
+  openLiveSocket(`${proto}//${window.location.host}/api/ws`, {
+    onOpen(missedUpdates) {
+      liveDot.classList.add("connected");
+      if (missedUpdates) refreshSnapshot().catch(() => {});
+    },
+    onClose() {
+      liveDot.classList.remove("connected");
+    },
+    onMessage(data) {
+      try {
+        const msg = JSON.parse(data) as {
+          type?: string;
+          pixels?: PixelInput[];
+          totalPlaced?: number;
+          online?: number;
+        };
+        if (typeof msg.totalPlaced === "number") totalPlaced = msg.totalPlaced;
+        if (typeof msg.online === "number") onlineCount = msg.online;
+        if (msg.type === "pixels" && Array.isArray(msg.pixels)) {
+          applyPixelUpdates(msg.pixels);
+        }
+        updateStatsUi();
+      } catch {
+        // Ignore malformed frame
       }
-    }, 30_000);
-  });
-
-  ws.addEventListener("message", (evt) => {
-    if (typeof evt.data !== "string") return;
-    try {
-      const msg = JSON.parse(evt.data) as {
-        type?: string;
-        pixels?: PixelInput[];
-        totalPlaced?: number;
-        online?: number;
-      };
-      if (typeof msg.totalPlaced === "number") totalPlaced = msg.totalPlaced;
-      if (typeof msg.online === "number") onlineCount = msg.online;
-      if (msg.type === "pixels" && Array.isArray(msg.pixels)) {
-        applyPixelUpdates(msg.pixels);
-      }
-      updateStatsUi();
-    } catch {
-      // Ignore malformed frame
-    }
-  });
-
-  ws.addEventListener("close", () => {
-    liveDot.classList.remove("connected");
-    if (wsPingTimer !== null) {
-      window.clearInterval(wsPingTimer);
-      wsPingTimer = null;
-    }
-    const delay = wsReconnectDelay;
-    wsReconnectDelay = Math.min(15_000, wsReconnectDelay * 2);
-    window.setTimeout(connectWebSocket, delay);
+    },
   });
 }
 
@@ -1536,6 +1616,7 @@ function connectWebSocket(): void {
 async function init(): Promise<void> {
   buildPalette();
   updateSessionUi();
+  updatePaidUi();
   updateStatsUi();
   resizeCanvas();
   window.addEventListener("resize", resizeCanvas);

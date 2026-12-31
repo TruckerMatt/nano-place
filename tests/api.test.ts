@@ -9,14 +9,10 @@ import {
   xnoToRaw,
   type PaymentPayload,
 } from "../src/nano402/x402";
+import { signChallengeToken } from "../src/nano402/challenge";
 import { TOTAL_PIXELS, priceXnoForPixelCount } from "../src/palette";
+import { MERCHANT, OTHER_ADDR, seedConfirmedBlock } from "./helpers";
 
-const MERCHANT =
-  "nano_1b5ggqf3bue5urkm3k6xh9a5iwz6jsqi5d8kd3br5h1gomrmbjofn4a7e11d";
-const OTHER_ADDR =
-  "nano_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr3";
-const PAYER =
-  "nano_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr3";
 const TEST_SECRET = "test-session-secret-0123456789abcdef";
 
 function createMockCanvasStub() {
@@ -26,6 +22,7 @@ function createMockCanvasStub() {
     { payer: string | null; tx: string | null; paidVia: string | null; updatedAt: number }
   >();
   let totalPlaced = 0;
+  const ops = new Set<string>();
 
   return {
     buf,
@@ -61,13 +58,18 @@ function createMockCanvasStub() {
           updatedAt: m?.updatedAt ?? null,
         });
       }
+      if (url.pathname === "/op") {
+        return Response.json({ painted: ops.has(url.searchParams.get("key") ?? "") });
+      }
       if (url.pathname === "/paint") {
         const body = (await req.json()) as {
           pixels: Array<{ x: number; y: number; c: number }>;
           payer?: string;
           tx?: string;
           paidVia?: string;
+          idempotencyKey?: string;
         };
+        if (body.idempotencyKey) ops.add(body.idempotencyKey);
         for (const p of body.pixels) {
           const idx = p.y * 1000 + p.x;
           buf[idx] = p.c;
@@ -93,36 +95,10 @@ function makeEnv(rpcUrl = "https://mock-rpc.local"): Bindings {
     NANO_NETWORK: "nano:mainnet",
     MERCHANT_NANO_ADDRESS: MERCHANT,
     SESSION_SECRET: TEST_SECRET,
+    NANO402_AUDIENCE: "nano-place",
     NANO402_LEDGER: {} as DurableObjectNamespace,
     CANVAS_DO: {} as DurableObjectNamespace,
   };
-}
-
-function seedConfirmedBlock(
-  rpc: MockNanoRpcClient,
-  hash: string,
-  amountRaw: string,
-  nowSec: number
-) {
-  rpc.seedBlock(hash, {
-    block_account: PAYER,
-    amount: amountRaw,
-    height: "1",
-    local_timestamp: String(nowSec),
-    confirmed: true,
-    subtype: "send",
-    block: {
-      type: "state",
-      account: PAYER,
-      link_as_account: MERCHANT,
-      link: "0".repeat(64),
-      previous: "0".repeat(64),
-      representative: MERCHANT,
-      balance: "0",
-      signature: "0".repeat(128),
-      work: "0".repeat(16),
-    },
-  });
 }
 
 function createHarness(fetchImpl?: typeof fetch) {
@@ -138,6 +114,25 @@ function createHarness(fetchImpl?: typeof fetch) {
     nowSeconds: () => nowSec,
   });
   return { app, rpc, ledger, canvasStub, nowSec, env: makeEnv() };
+}
+
+/** Header proving that the caller holds a challenge for exactly this amount. */
+async function challengeHeader(amountRaw: string, iat: number): Promise<Record<string, string>> {
+  const token = await signChallengeToken(
+    {
+      cid: "test-challenge",
+      r: "POST /api/pixels",
+      p: MERCHANT,
+      a: amountRaw,
+      n: "nano:mainnet",
+      iat,
+      exp: iat + 120,
+      ex: true,
+      aud: "nano-place",
+    },
+    TEST_SECRET
+  );
+  return { "X-Nano402-Challenge": token };
 }
 
 describe("NanoPlace API", () => {
@@ -213,7 +208,7 @@ describe("NanoPlace API", () => {
   it("blocks underpayment: rejects a 1-pixel 402 challenge submitted with a 5-pixel batch body", async () => {
     const { app, rpc, nowSec, env } = createHarness();
 
-    // Step 1: Request challenge for 1 pixel (0.0001 XNO + wallet offset)
+    // Step 1: Request challenge for 1 pixel (0.0001 XNO + unique offset)
     const chalRes = await app.request(
       "/api/pixels",
       {
@@ -232,8 +227,7 @@ describe("NanoPlace API", () => {
     expect(BigInt(req1.amount)).toBeLessThan(xnoToRaw("0.0002"));
 
     // Step 2: Seed valid payment for that 1-pixel amount
-    const txHash = "1".repeat(64);
-    seedConfirmedBlock(rpc, txHash, req1.amount, nowSec);
+    const txHash = seedConfirmedBlock(rpc, req1.amount, nowSec);
 
     const paymentPayload: PaymentPayload = {
       x402Version: 2,
@@ -294,12 +288,11 @@ describe("NanoPlace API", () => {
     expect(decoded.ok).toBe(true);
     if (!decoded.ok) return;
     const accepted = decoded.value.accepts[0];
-    // Charged for 1 pixel (0.0001 XNO + small wallet offset)
+    // Charged for 1 pixel (0.0001 XNO + small unique offset)
     expect(BigInt(accepted.amount)).toBeGreaterThanOrEqual(xnoToRaw("0.0001"));
     expect(BigInt(accepted.amount)).toBeLessThan(xnoToRaw("0.0002"));
 
-    const txHash = "B".repeat(64);
-    seedConfirmedBlock(rpc, txHash, accepted.amount, nowSec);
+    const txHash = seedConfirmedBlock(rpc, accepted.amount, nowSec);
 
     const payload: PaymentPayload = {
       x402Version: 2,
@@ -361,12 +354,11 @@ describe("NanoPlace API", () => {
       amountRaw: string;
       amountXno: string;
     };
-    // Wallet-safe 6-decimal precision
-    expect(intent.amountXno.split(".")[1]?.length ?? 0).toBeLessThanOrEqual(6);
+    // Unique down to single raw, so the amount cannot be guessed
+    expect(BigInt(intent.amountRaw) % 10n ** 15n).not.toBe(0n);
 
     // 2. Fund session
-    const topupHash = "C".repeat(64);
-    seedConfirmedBlock(rpc, topupHash, intent.amountRaw, nowSec);
+    const topupHash = seedConfirmedBlock(rpc, intent.amountRaw, nowSec);
     const topupRes = await app.request(
       "/api/sessions/topup",
       {
@@ -481,12 +473,12 @@ describe("NanoPlace API", () => {
       nowSeconds: 1_750_000_000,
     });
 
-    const badAmt = await app.request("/api/check-payment?amount=abc", {}, env);
-    expect(badAmt.status).toBe(400);
+    const noChallenge = await app.request(`/api/check-payment?amount=${targetAmount}`, {}, env);
+    expect(noChallenge.status).toBe(401);
 
     const foundRes = await app.request(
-      `/api/check-payment?amount=${targetAmount}&since=1749999900`,
-      {},
+      "/api/check-payment",
+      { headers: await challengeHeader(targetAmount, 1_749_999_960) },
       env
     );
     expect(foundRes.status).toBe(200);
@@ -536,8 +528,8 @@ describe("NanoPlace API", () => {
 
     const { app, env } = createHarness(mockFetch);
     const res = await app.request(
-      `/api/check-payment?amount=${targetAmount}&since=1749999900`,
-      {},
+      "/api/check-payment",
+      { headers: await challengeHeader(targetAmount, 1_749_999_960) },
       env
     );
     expect(res.status).toBe(200);
@@ -648,8 +640,7 @@ describe("NanoPlace API", () => {
       intentToken: string;
       amountRaw: string;
     };
-    const topupHash = "F".repeat(64);
-    seedConfirmedBlock(rpc, topupHash, intent.amountRaw, nowSec);
+    const topupHash = seedConfirmedBlock(rpc, intent.amountRaw, nowSec);
     const topupRes = await app.request(
       "/api/sessions/topup",
       {
@@ -673,13 +664,14 @@ describe("NanoPlace API", () => {
       },
       env
     );
-    expect(failPaint.status).toBe(503);
+    // Not a 5xx: nano402 would give the money back a second time
+    expect(failPaint.status).toBe(424);
     const body = (await failPaint.json()) as { refunded: boolean };
     expect(body.refunded).toBe(true);
     expect(failPaint.headers.get("X-Nano402-Balance-Raw")).toBe(session.balanceRaw);
   });
 
-  it("succeeds on retry after transient CanvasDO /paint failure and clamps /api/check-payment since & lookup cap", async () => {
+  it("succeeds on retry after transient CanvasDO /paint failure and caps /api/check-payment lookups", async () => {
     const nowSec = 1_750_000_000;
     const rpc = new MockNanoRpcClient();
     const ledger = new InMemoryLedgerClient();
@@ -714,13 +706,13 @@ describe("NanoPlace API", () => {
       env
     );
     const intent = (await intentRes.json()) as { intentToken: string; amountRaw: string };
-    seedConfirmedBlock(rpc, "9".repeat(64), intent.amountRaw, nowSec);
+    const topupHash = seedConfirmedBlock(rpc, intent.amountRaw, nowSec);
     const topupRes = await app.request(
       "/api/sessions/topup",
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ hash: "9".repeat(64), intentToken: intent.intentToken }),
+        body: JSON.stringify({ hash: topupHash, intentToken: intent.intentToken }),
       },
       env
     );
@@ -740,7 +732,7 @@ describe("NanoPlace API", () => {
     expect(paintOk.status).toBe(201);
     expect(paintCalls).toBe(2);
 
-    // Check /api/check-payment caps block_info lookups at 8 and clamps since=0
+    // Check /api/check-payment caps block_info lookups at 3 and ignores the caller's since
     let blockInfoCalls = 0;
     const targetAmount = xnoToRaw("0.000109").toString();
     const manyBlocks: Record<string, { amount: string }> = {};
@@ -758,19 +750,19 @@ describe("NanoPlace API", () => {
         }
         if (reqBody.action === "block_info") {
           blockInfoCalls++;
-          // Stale timestamp (older than clamped since window of nowSec - 600)
+          // Stale timestamp (older than the challenge)
           return Response.json({ confirmed: "true", local_timestamp: String(nowSec - 900) });
         }
         return Response.json({ history: [] });
       },
     });
     const capRes = await cappedApp.request(
-      `/api/check-payment?amount=${targetAmount}&since=0`,
-      {},
+      "/api/check-payment?since=0",
+      { headers: await challengeHeader(targetAmount, nowSec) },
       env
     );
     expect(capRes.status).toBe(200);
     expect(await capRes.json()).toEqual({ found: false });
-    expect(blockInfoCalls).toBe(8);
+    expect(blockInfoCalls).toBe(3);
   });
 });

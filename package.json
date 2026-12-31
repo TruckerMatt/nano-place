@@ -15,6 +15,7 @@
     "deploy": "wrangler deploy",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
+    "check:nano402": "node scripts/nano402.mjs check",
     "check:worker": "npm run build && wrangler deploy --dry-run"
   },
   "dependencies": {
@@ -25,7 +26,7 @@
     "@cloudflare/workers-types": "^4.20241106.0",
     "esbuild": "^0.28.2",
     "typescript": "^5.6.0",
-    "vitest": "^3.0.0",
-    "wrangler": "^3.84.0"
+    "vitest": "^5.1.2",
+    "wrangler": "^4.177.0"
   }
 }

@@ -82,26 +82,10 @@
           <canvas id="minimap" width="120" height="120"></canvas>
         </div>
 
-        <!-- Single pixel action popover -->
-        <div id="single-bar" class="action-bar" hidden>
-          <span class="swatch-preview" id="single-swatch"></span>
-          <span id="single-label" class="action-label">(500, 500)</span>
-          <button id="single-paint-btn" type="button" class="btn-primary">
-            Paint · 0.0001 XNO
-          </button>
-          <button id="single-cancel-btn" type="button" class="btn-ghost" title="Cancel selection">
-            ✕
-          </button>
-        </div>
-
-        <!-- Multi-pixel stamp commit bar -->
-        <div id="batch-bar" class="action-bar" hidden>
-          <span id="batch-label" class="action-label">0 / 25 pixels drafted</span>
-          <button id="batch-undo-btn" type="button" class="btn-ghost">Undo</button>
-          <button id="batch-clear-btn" type="button" class="btn-ghost">Clear</button>
-          <button id="batch-paint-btn" type="button" class="btn-primary">
-            Paint Batch
-          </button>
+        <!-- Payment that arrived but was not painted yet -->
+        <div id="paid-bar" class="action-bar paid-bar" role="status" hidden>
+          <span id="paid-label" class="action-label"></span>
+          <button id="paid-retry-btn" type="button" class="btn-primary">Paint now (already paid)</button>
         </div>
 
         <!-- Pixel inspector card -->
@@ -138,6 +122,28 @@
 
       <!-- Bottom Palette & Mode Dock -->
       <footer class="dock">
+        <!-- Single pixel action popover -->
+        <div id="single-bar" class="action-bar" hidden>
+          <span class="swatch-preview" id="single-swatch"></span>
+          <span id="single-label" class="action-label">(500, 500)</span>
+          <button id="single-paint-btn" type="button" class="btn-primary">
+            Paint · 0.0001 XNO
+          </button>
+          <button id="single-cancel-btn" type="button" class="btn-ghost" title="Cancel selection">
+            ✕
+          </button>
+        </div>
+
+        <!-- Multi-pixel stamp commit bar -->
+        <div id="batch-bar" class="action-bar" hidden>
+          <span id="batch-label" class="action-label">0 / 25 pixels drafted</span>
+          <button id="batch-undo-btn" type="button" class="btn-ghost">Undo</button>
+          <button id="batch-clear-btn" type="button" class="btn-ghost">Clear</button>
+          <button id="batch-paint-btn" type="button" class="btn-primary">
+            Paint Batch
+          </button>
+        </div>
+
         <div class="dock-toolbar">
           <div class="mode-tabs" role="tablist" aria-label="Canvas mode">
             <button type="button" class="mode-tab active" data-mode="single" role="tab" aria-selected="true">
@@ -176,7 +182,8 @@
 
         <p class="modal-desc">
           Top up once to paint instantly with <strong>0ms latency</strong> — no wallet popup per pixel.
-          Unused credits stay on your browser session token.
+          Unused credits belong to a session token in this browser, valid for 30 days. Clearing it, or
+          letting it expire, can lose the balance.
         </p>
 
         <div class="session-balance-box">
@@ -189,6 +196,7 @@
             Clear
           </button>
         </div>
+        <p class="modal-desc" id="modal-session-expiry" hidden></p>
 
         <div class="preset-row">
           <button type="button" class="preset-btn" data-amount="0.001">
@@ -236,6 +244,10 @@
             <a id="topup-wallet-link" href="#" class="btn-blue">Open in Nano Wallet</a>
             <button id="topup-copy-amt-btn" type="button" class="btn-ghost">Copy Exact Amount</button>
           </div>
+          <p class="modal-desc">
+            Use the button, link or QR code: the amount must match to the last digit. A wallet that rounds
+            it to 6 decimals will not be recognized.
+          </p>
 
           <p class="topup-status" id="topup-status">Waiting for payment…</p>
 
